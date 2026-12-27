@@ -113,6 +113,39 @@ static int usage(void) {
     return 2;
 }
 
+// MKW_CAP_LOOP=<n> (a measurement): the last frame's submissions n more times over the memory the capture ends with, no
+// presents: the GPU's time for one same frame, long enough for its clock to settle and for a counter tool beside it. With
+// MKW_AB=1 (an iteration each) a switch set to "ab" is measured in one run. The median of each block's frames.
+static int by_ns(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+static void loop_frame(const GfxBackend *b, uint64_t *const *hs, const int *cnt, int n) {
+    const int it = cfg_get("MKW_CAP_LOOP") ? atoi(cfg_get("MKW_CAP_LOOP")) : 0;
+    if (it <= 0 || !n || !perf_gpu_stats) return;
+    uint64_t *g[2] = {calloc((size_t)it, 8), calloc((size_t)it, 8)}, *w[2] = {calloc((size_t)it, 8), calloc((size_t)it, 8)};
+    int k[2] = {0, 0};
+    PerfGpu p = {0};
+    perf_gpu_stats(&p);
+    for (int i = 0; i < it; i++) {
+        rt_ab_force(i & 1);
+        const uint64_t t0 = plat_now_ns();
+        for (int j = 0; j < n; j++) b->submit(hs[j], cnt[j]);
+        b->finish();
+        const uint64_t t1 = plat_now_ns();
+        p = (PerfGpu){0};
+        perf_gpu_stats(&p);
+        if (i >= 4) g[i & 1][k[i & 1]] = p.gpu_ns, w[i & 1][k[i & 1]++] = t1 - t0;
+    }
+    for (int s = 0; s < 2; s++) {
+        if (!k[s]) continue;
+        qsort(g[s], (size_t)k[s], 8, by_ns), qsort(w[s], (size_t)k[s], 8, by_ns);
+        printf("loop: %c: %d frames, GPU median %.2f ms (10%% %.2f, 90%% %.2f), submit to done %.2f ms\n", 'A' + s, k[s],
+               (double)g[s][k[s] / 2] / 1e6, (double)g[s][k[s] / 10] / 1e6, (double)g[s][k[s] * 9 / 10] / 1e6, (double)w[s][k[s] / 2] / 1e6);
+    }
+    fflush(stdout);
+}
+
 static void env_default(const char *name, const char *value) {
     if (!getenv(name)) plat_setenv(name, value);
 }
@@ -185,6 +218,9 @@ int cap_replay_main(int argc, char **argv) {
     // 7-22 s of state are made of.
     uint64_t type_ns[CAP_LAST + 1] = {0}, type_n[CAP_LAST + 1] = {0}, t_rec = plat_now_ns();
     uint32_t prev = 0, wimg_skipped = 0;
+    enum { LOOP_SUBS = 32 };
+    uint64_t *last_hs[LOOP_SUBS];   // the last frame's submissions
+    int last_cnt[LOOP_SUBS], last_n = 0, last_new = 0;
     for (int seen_submit = 0; cap_in_next(in, &h);) {
         uint64_t now = plat_now_ns();
         if (prev) type_ns[prev] += now - t_rec;
@@ -319,7 +355,8 @@ int cap_replay_main(int argc, char **argv) {
             b->submit(hs, (int)n);
             sub_ns += plat_now_ns() - t0, sub_cpu += plat_self_cpu_ns() - c0;
             submits++;
-            free(hs);
+            if (last_new) last_new = last_n = 0;
+            if (last_n < LOOP_SUBS) last_hs[last_n] = hs, last_cnt[last_n++] = (int)n;   // MKW_CAP_LOOP
             break;
         }
         case CAP_PRESENT: {
@@ -370,7 +407,7 @@ int cap_replay_main(int argc, char **argv) {
             rec_stats_log();            // MKW_TRACE=perf: the recorder ring's waits, per frame
             const tex_t *t = pin(&p.t);
             b->present(t, p.has_crop ? p.crop : NULL, 0);
-            presents++;
+            presents++, last_new = 1;
             char png[1200];
             // The first frame is saved apart (warm-*), not compared: its foliage reads zero in about half the replays
             // (cause open); the frames after it are the same in every replay.
@@ -434,6 +471,7 @@ int cap_replay_main(int argc, char **argv) {
     }
     cap_in_close(in);
     b->finish();
+    loop_frame(b, last_hs, last_cnt, last_n);
     vk_pt_flush(frame, presents);   // MKW_PASS_TIMING: the GPU time of the replayed frames
     vk_mem_replay_log(presents);    // mirror and shadow traffic per presented frame (MKW_MEMORY=mirror)
     long errors = vk_validation_errors_total();

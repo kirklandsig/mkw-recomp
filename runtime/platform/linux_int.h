@@ -4,7 +4,9 @@
 
 int read_u64_file(const char *path, uint64_t *v);   // linux_sys.c: a decimal number from a sysfs or /proc file
 // linux_mem.c: the state of each guest page (pstate), and the write watch over a fresh mapping
-#define PS_LIMIT (1ull << 39)
+#define PS_LIMIT (1ull << 38)
+void gn_signal(uint64_t pc);   // cpu/guest_native.c: a handler over the game's own code gets the host's x18 back
+const char *plat_android_dir(void);   // linux_android.c: the app's external files folder
 enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW };   // PS_NONE.. are committed: PLAT_PROT_* + PS_NONE
 void ps_set(uint64_t addr, uint64_t n, uint8_t v);
 void ww_register(uint64_t addr, uint64_t n);

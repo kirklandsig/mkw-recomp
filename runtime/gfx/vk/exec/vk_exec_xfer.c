@@ -476,13 +476,13 @@ static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopy
     memset(s, 0, sizeof *s);
     if (!t) return 0;
     TexVkFormat f;
-    int decoded = tex_vk_format(t->d.format, &f) && f.astc_bw && decoded_ok;
+    int decoded = tex_vk_format(t->d.format, &f) && (f.astc_bw || f.bc) && decoded_ok;
     if (!decoded && (!tex_vk_format(t->d.format, &f) || f.vk != f.ideal || f.expand_rgb || f.astc_bw)) {
         warn_once(W_FORMAT, "copy of format %#x texture (decoded or expanded on upload): skipped", t->d.format);
         return 0;
     }
     s->bpb = nvn_fmt_bpb(t->d.format, &s->bw, &s->bh);
-    if (decoded) s->astc_bw = f.astc_bw, s->astc_bh = f.astc_bh;
+    if (decoded) s->astc_bw = f.astc_bw ? f.astc_bw : 4, s->astc_bh = f.astc_bh ? f.astc_bh : 4;   // BC: 4x4
     s->img = vk_texture_get(t);
     if (!s->img || !s->bpb) {
         warn_once(W_FORMAT, "copy of format %#x texture without an image: skipped", t->d.format);

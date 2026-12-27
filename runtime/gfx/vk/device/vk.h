@@ -75,7 +75,9 @@ typedef struct VkCtx {
         has_mesh,                           // VK_EXT_mesh_shader with taskShader and meshShader (MKW's 25 task/mesh)
         has_depth_clip_control,             // VK_EXT_depth_clip_control: -1..1 depth by negativeOneToOne, else the
                                             // vertex or mesh shader converts it (vk_spirv_depth.c)
+        has_bc,                             // textureCompressionBC; without it (Mali) BC is decoded (vk_bcdec.c)
         has_astc_ldr,                       // textureCompressionASTC_LDR (enabled when reported)
+        has_astc_hdr,                       // textureCompressionASTC_HDR (likewise)
         has_calibrated,                     // VK_KHR_calibrated_timestamps, with MKW_TRACE_TL=1 only
         has_emh,                            // VK_EXT_external_memory_host: pools imported when a shadow does not fit
         has_dma_buf,                        // VK_EXT_external_memory_dma_buf: zero-copy pools (MKW_UDMABUF, Linux)
@@ -101,6 +103,7 @@ typedef struct VkCtx {
     uint32_t min_imported_host_alignment;   // VK_EXT_external_memory_host
     int has_occupancy;
     int has_present_wait;                   // VK_KHR_present_wait (gfx_present.c: the display's vblank phase)                      // VK_NV_compute_occupancy_priority (frame generation's compute)
+    int has_display_timing;                 // VK_GOOGLE_display_timing (gfx_present.c, MKW_DISPLAY_TIME)
     int has_anti_lag;                       // VK_AMD_anti_lag with antiLag: AMD Anti-Lag 2 (vk_antilag.c)
     int anti_lag_have;                      // the device has VK_AMD_anti_lag (enabled only with MKW_ANTILAG at start)
     int has_present_id;                     // VK_KHR_present_id with presentId: Reflex's markers name the presents
@@ -188,6 +191,8 @@ uint64_t vk_present_flip(void);
 // The same with a VkPresentIdKHR (Reflex, vk_reflex_frame.c; the vblank phase's measure), 0 none. Returns the id the
 // present went out with: MKW_LATENCY's own while it measures (vk_latency.c), else present_id.
 uint64_t vk_present_flip_id(uint64_t present_id);
+void vk_present_flip_slot(uint64_t slot);   // the next flip's slot (MKW_DISPLAY_TIME)
+int vk_present_at_refresh(void);            // flips name their refresh now and need not wait for their slot
 // ---- MKW_LATENCY (vk_latency.c): controller read to screen
 int vk_lat_on(void);
 uint64_t vk_lat_next_id(void);                                   // the next host present's id, 0 without present wait
@@ -350,6 +355,7 @@ const uint8_t *vk_usnap_map(VkBuffer b);   // the host mapping of a snapshot are
 int vk_usnap_find_buf(uint64_t addr, uint64_t n, uint64_t align, VkDescriptorBufferInfo *out);   // storage or vertex buffer
 uint64_t vk_usnap_ssbo_max(void);   // MKW_USNAP_SSBO: storage buffers up to this size in the uniform snapshot, 0 none
 uint64_t vk_usnap_vbuf_max(void);   // MKW_USNAP_VBUF: vertex buffers in the snapshot (bytes, 0 off)
+void vk_mem_resolve_rest(uint64_t addr, uint64_t avail);   // a use whose size is unknown: the pool's rest, up to 16 MiB, cleaned (vk_mem_zc.c)
 int vk_mem_zero_copy(void);         // MKW_UDMABUF: pools may be the game's own pages (vk_mem_zc.c)
 void vk_usnap_drop(uint64_t addr, uint64_t n);   // the replay makes the GPU write [addr, addr+n) of guest memory
 void vk_usnap_drop_pos(uint64_t addr, uint64_t n, uint64_t pos);   // MKW_PLAN_DROP: pre-stamp drop_at during plan()
@@ -541,6 +547,7 @@ void vk_mem_relieve(uint64_t bytes, const char *what);
 // vk_upload_begin plus vk_staging(size, buf, NULL) into *map, sending the open batch first when out of memory
 VkCommandBuffer vk_upload_begin_staging(VkDeviceSize size, VkBuffer *buf, void **map);
 uint64_t vk_upload_flush(int wait);
+void vk_upload_wait(uint64_t seq);  // until batch seq is done on the GPU
 int vk_upload_done(uint64_t seq);   // batch seq (vk_upload_flush's answer) is done on the GPU; no wait
 void vk_upload_flush_over(VkDeviceSize limit);   // sends the open batch once it holds that much staging or ASTC work
 void vk_upload_work(uint64_t texels);            // ASTC texels the open batch decodes (vk_upload_flush_over)
@@ -783,6 +790,7 @@ void vk_texture_storage_census_log(void);   // how many images were ever bound a
 uint64_t vk_texture_last_write(const tex_t *t);    // timeline value of the newest submission recorded to write it; 0: none
 size_t vk_texture_texel_span(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint64_t row, uint64_t img);   // bytes ReadTexels spans; 0 for a bad region
 int vk_texture_small_dirty(void);                   // a small or pitch mirrored target holds GPU texels its storage lacks
+void vk_texture_read_ahead_small(uint64_t fence);   // the replay sent submission fence: the copies of them queued behind it
 void vk_texture_write_back_small(uint64_t fence);   // writes those rendered by work up to fence back to storage
 void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change, int *pages_written);   // vk_dump
 int vk_texture_slot_swz(int id, uint8_t swz[4]);    // vk_dump: swizzle of the descriptor in slot id

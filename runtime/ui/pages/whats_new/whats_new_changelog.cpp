@@ -8,7 +8,11 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions"   // #embed in C++
 static const unsigned char changelog[] = {
+#ifdef __ANDROID__
+#include <embed/CHANGELOG_md.inc>
+#else
 #embed "../../../../CHANGELOG.md"
+#endif
 };
 #pragma clang diagnostic pop
 static_assert(sizeof changelog > 1000, "CHANGELOG.md not embedded");

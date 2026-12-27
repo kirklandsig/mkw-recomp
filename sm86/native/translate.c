@@ -255,7 +255,7 @@ static void assemble(StBuilder *b, const Sm86Input *input, const char **source, 
         b->cbufs[0] = 1; /* the split's guard reads the original grid dimensions */
     StLines search = st_memory_functions(b), head = st_declarations(b);
     if (first_form) {
-        st_line(b->c, &head, "layout(constant_id = 32752) const uint FIRST_STORE = 0u;");
+        st_line(b->c, &head, "layout(constant_id = 2032) const uint FIRST_STORE = 0u;");
         b->reflection = st_json_add(b, b->reflection, "first_store", F("%d", first_form));
         b->reflection = st_json_add(b, b->reflection, "first_store_indirect", "1");
     }

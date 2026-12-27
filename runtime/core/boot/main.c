@@ -1048,6 +1048,10 @@ static int run_launcher(int argc, char **argv) {
     play();
 }
 
+#ifdef __ANDROID__
+int mkw_main(int argc, char **argv);   // platform/linux_android.c's SDL_main calls it
+#define main mkw_main
+#endif
 int main(int argc, char **argv) {
 #ifdef _WIN32
     // this executable for what it starts (tools/prepare/machine.py runtime_exe): it may be renamed (#1283)

@@ -45,7 +45,7 @@ static void clear_barrier(VkExec *ex, VkImage img, uint32_t level, uint32_t laye
         mode = rt_knob("CLEAR_RUN", "1");
         if (mode != 1) rt_log("vk: a barrier before every image clear%s (MKW_CLEAR_RUN)", mode == 2 ? " in the A blocks" : "");
     }
-    int run = RT_KNOB_ON(mode) && ex->barrier_at >= 0 && ex->clear_run_at == ex->recorded && ex->nclr > 0 &&
+    int run = RT_KNOB_ON(mode) && !ex->owed && ex->barrier_at >= 0 && ex->clear_run_at == ex->recorded && ex->nclr > 0 &&
               ex->nclr < (int)(sizeof ex->clr / sizeof ex->clr[0]);
     for (int i = 0; run && i < ex->nclr; i++)
         if (ex->clr[i].img == img && ex->clr[i].level == level && layer0 < ex->clr[i].layer0 + ex->clr[i].layers &&

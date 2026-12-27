@@ -18,6 +18,7 @@
 #include "vk.h"
 #include "vk_defaults.h"
 #include "vk_gpu_check.h"
+#include "mali_arena.h"
 #include "platform/platform.h"
 #include "vr/vr.h"
 
@@ -162,7 +163,12 @@ static int create_instance(void) {
 // VK_EXT_depth_clip_control is optional too (has_depth_clip_control): without it the vertex and mesh shaders convert
 // NVN's -1..1 depth themselves (vk_spirv_depth.c). Honeykrisp (Mesa 26.3.1, Apple M2) does not offer it, and with it
 // required the M2 was skipped for llvmpipe (26/11/2026).
-static const char *const k_required_ext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+static const char *const k_required_ext[] = {
+    VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+#ifndef __ANDROID__   // Mali has none: every set is then allocated and bound (vk_pipe_layout.c with max_push 0)
+    VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+#endif
+};
 
 // Appends name to the comma-separated list in buf
 static void list_add(char *buf, size_t size, const char *name) {
@@ -285,6 +291,9 @@ static int pick_device(void) {
     if (!n) { rt_log("vk: no Vulkan device"); return 0; }
     VkPhysicalDevice *pd = calloc(n, sizeof *pd);
     vkEnumeratePhysicalDevices(g_vk.instance, &n, pd);
+#ifdef __ANDROID__
+    mali_arena_install();   // the driver is loaded now
+#endif
     const char *name;
     int want = gpu_want(&name);
     int best = -1, best_score = -1;
@@ -620,6 +629,10 @@ static int create_device(void) {
     const int want_wait = vk_lat_on() || pl_forced || (fg_start && !(pl && !strcmp(pl, "0")));
     if (want_wait || g_vk.low_latency2_spec)
         OPTIONAL_EXT(has_present_id, VK_KHR_PRESENT_ID_EXTENSION_NAME, presentid, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR);
+#ifdef __ANDROID__
+    if (has_ext(ep, ne, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME))   // the refresh each present is shown at (gfx_present.c)
+        g_vk.has_display_timing = 1, ext[n_ext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
+#endif
     if (g_vk.has_present_id && want_wait)   // when each present reached the display: the vblank phase (gfx_present.c)
         OPTIONAL_EXT(has_present_wait, VK_KHR_PRESENT_WAIT_EXTENSION_NAME, pwait,
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR);
@@ -688,7 +701,9 @@ static int create_device(void) {
     if (!h->samplerAnisotropy) list_add(miss, sizeof miss, "samplerAnisotropy");
     if (!h->independentBlend) list_add(miss, sizeof miss, "independentBlend");
     if (!h->geometryShader) list_add(miss, sizeof miss, "geometryShader");
+#ifndef __ANDROID__   // decoded on the CPU at upload (vk_bcdec.c)
     if (!h->textureCompressionBC) list_add(miss, sizeof miss, "textureCompressionBC");
+#endif
     if (miss[0]) { rt_log("vk: required features missing on %s: %s", g_vk.props.deviceName, miss); free(c); return 0; }
     if (g_vk.has_depth_clip_control && !c->clip.depthClipControl) g_vk.has_depth_clip_control = 0;
     rt_log("vk: depth -1..1 (NVN NEAR_IS_MINUS_W): %s", g_vk.has_depth_clip_control
@@ -716,6 +731,8 @@ static int create_device(void) {
     g_vk.has_placed = has_placed && c->placed.memoryMapPlaced && c->placed.memoryUnmapReserve;
     c->placed.memoryMapRangePlaced = VK_FALSE;   // whole allocations only
     g_vk.has_astc_ldr = h->textureCompressionASTC_LDR;
+    g_vk.has_astc_hdr = c->f13.textureCompressionASTC_HDR;
+    g_vk.has_bc = h->textureCompressionBC;
     {
         const char *e = cfg_get("MKW_FEEDBACK");
         int layout_ok = has_fbl && has_lr && c->fbl.attachmentFeedbackLoopLayout && c->lr.dynamicRenderingLocalRead;

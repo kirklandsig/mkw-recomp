@@ -1,6 +1,7 @@
 // CPU reads of GPU-written storage: mirrored textures the GPU rendered into, written back to their storage when the
 // CPU reads it (an invalidate, a memcpy, ReadTexels) or waits for their fence (the small ones). From vk_tex_texel.c.
 #include <stdlib.h>
+#include <string.h>
 
 #include "gfx.h"
 #include "host.h"
@@ -43,8 +44,8 @@ static int still_listed(const Tex *e, uint64_t addr) {
     return 0;
 }
 
-// hit: oldest render first. Called holding the texture lock once (lock()), which it leaves and takes again.
-static void write_back_hits(Tex **hit, int k) {
+// The copies of the images hit[] into the open upload batch (texture lock held); their number, the list in *out.
+static int record_reads(Tex **hit, int k, WbRead **out) {
     WbRead *rs = NULL;
     int n = 0, cap = 0;
     for (int i = 0; i < k; i++) {
@@ -68,16 +69,17 @@ static void write_back_hits(Tex **hit, int k) {
             }
         if (n == n0) e->gpu_dirty = 0;   // nothing of it can be read back (ASTC, packed depth-stencil)
     }
-    if (!n) {
-        free(rs);
-        return;
-    }
-    unlock();
-    vk_upload_flush(1);
-    lock();
+    if (!n) free(rs), rs = NULL;
+    *out = rs;
+    return n;
+}
+
+// The rows of reads whose copies are done, into storage (texture lock held); frees rs. ahead: read_ahead's, which a
+// full write-back may have overtaken since.
+static void finish_reads(WbRead *rs, int n, int ahead) {
     for (int i = 0; i < n; i++) {   // all checked first: the writes below are CPU writes to the storage
         WbRead *w = &rs[i];
-        if (!still_listed(w->e, w->addr)) continue;   // destroyed meanwhile
+        if (!still_listed(w->e, w->addr) || (ahead && !w->e->gpu_dirty)) continue;   // destroyed or written back meanwhile
         w->ok = !rewritten_since_gpu(w->e);
         if (w->e->gpu_seq == w->seq) w->e->gpu_dirty = 0;   // else a newer render, recorded meanwhile, goes back later
     }
@@ -89,6 +91,17 @@ static void write_back_hits(Tex **hit, int k) {
         if (buf) storage_texels(&w->e->t, &w->g, &w->r, buf, 1), free(buf);
     }
     free(rs);
+}
+
+// hit: oldest render first. Called holding the texture lock once (lock()), which it leaves and takes again.
+static void write_back_hits(Tex **hit, int k) {
+    WbRead *rs;
+    const int n = record_reads(hit, k, &rs);
+    if (!n) return;
+    unlock();
+    vk_upload_flush(1);
+    lock();
+    finish_reads(rs, n, 0);
 }
 
 // Mirrored textures overlapping [addr, addr+size) that the GPU wrote since their last write-back.
@@ -174,8 +187,67 @@ void vk_texture_write_back(uint64_t addr, uint64_t size) {
 // wrong, then 0).
 int vk_texture_small_dirty(void) { return __atomic_load_n(&small_pending, __ATOMIC_ACQUIRE); }
 
+
+// MKW_TEX_READ_AHEAD (default 1; 0; "ab"): the copies those write-backs need are queued by the replay right behind the
+// submission that rendered the textures, instead of at the game's fence wait. There the copy goes to the end of the one
+// queue: with the next frame already sent (MKW_FENCE_EARLY, MKW_FENCE_AHEAD, a GPU that is behind) the game's main
+// thread waited for that whole frame's work, 29 of 54 ms on a Mali-G615 (26/12/2026); at best for one more round trip.
+typedef struct { WbRead *rs; int n; uint64_t fence, batch; } ReadAhead;
+#define RA_MAX 64
+static ReadAhead ra[RA_MAX];   // ra_lock: oldest first
+static int nra;
+static PlatMutex ra_lock = PLAT_MUTEX_INIT;
+
+void vk_texture_read_ahead_small(uint64_t fence) {   // the replay thread
+    static int mode = -1;
+    if (mode < 0) mode = rt_knob("TEX_READ_AHEAD", "1");
+    if (!RT_KNOB_ON(mode) || !vk_texture_small_dirty()) return;
+    plat_mutex_lock(&ra_lock);
+    const int full = nra == RA_MAX;
+    plat_mutex_unlock(&ra_lock);
+    if (full) return;   // nobody waits for fences: they go back when somebody does
+    Tex *hit[64];
+    int n = 0;
+    WbRead *rs;
+    lock();
+    plat_mutex_lock_shared(&owned_lock);
+    for (int i = 0; i < nowned && n < 64; i++) {
+        Tex *e = owned[i];
+        if (e->gpu_dirty && e->gpu_fence == fence && wb_at_fence(&e->t.d, e->t.L.size)) hit[n++] = e;
+    }
+    plat_mutex_unlock_shared(&owned_lock);
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && hit[j - 1]->gpu_seq > hit[j]->gpu_seq; j--) {
+            Tex *x = hit[j];
+            hit[j] = hit[j - 1], hit[j - 1] = x;
+        }
+    n = n ? record_reads(hit, n, &rs) : 0;
+    unlock();
+    if (!n) return;
+    const uint64_t batch = vk_upload_flush(0);
+    plat_mutex_lock(&ra_lock);
+    ra[nra++] = (ReadAhead){rs, n, fence, batch};   // the replay alone adds
+    plat_mutex_unlock(&ra_lock);
+}
+
+// Those of submissions up to fence, into storage. wb_lock held.
+static void take_read_ahead(uint64_t fence) {
+    for (;;) {
+        ReadAhead r = {0};
+        plat_mutex_lock(&ra_lock);
+        if (nra && ra[0].fence <= fence) r = ra[0], memmove(ra, ra + 1, sizeof *ra * (size_t)--nra);
+        plat_mutex_unlock(&ra_lock);
+        if (!r.n) return;
+        vk_upload_wait(r.batch);
+        lock();
+        finish_reads(r.rs, r.n, 1);
+        unlock();
+    }
+}
+
 void vk_texture_write_back_small(uint64_t fence) {
     plat_mutex_lock(&wb_lock);
+    take_read_ahead(fence);
     lock();
     __atomic_store_n(&small_pending, 0, __ATOMIC_RELAXED);
     plat_mutex_lock_shared(&owned_lock);

@@ -23,7 +23,8 @@ typedef struct __attribute__((aligned(16))) Cpu {
     uint64_t fpsr;           // 328
     uint64_t excl_val_hi;    // 336: upper half of a 128-bit exclusive pair (LDXP/LDAXP of two X registers)
     void *sj;                // 344: the newest live setjmp owner of this guest thread (cpu/sjlj.c)
-    uint8_t _pad[512 - 352];
+    uint64_t gn_sp, gn_x18, gn_tail;   // 352: guest_native.c: the host's stack and x18, a stub's way back
+    uint8_t _pad[512 - 376];
     __uint128_t v[32];       // 512
 } Cpu;
 
@@ -134,7 +135,7 @@ extern uint8_t rt_patch_on[] __attribute__((visibility("hidden")));
 // write tracking reads and clears them instead of asking the OS (GetWriteWatch, PAGEMAP_SCAN). After the store, so a
 // reader that clears a mark and then copies the page never misses it: a store the copy missed marks the page again.
 // The idea is Longshot's (builder/rt/a64.h A64_MARK; GPL-3.0, the idea only: docs/project/research.md).
-#define RT_MARKS_BASE 0x500000000000ull
+#define RT_MARKS_BASE 0x4800000000ull
 // A harness that runs lifted code without the table (tools/cpu/lift_diff.py, lift_game_diff.py) defines RT_MARK before
 // this header: the helpers below (stx, stl, the atomics) expand it here, so an #undef after the #include is too late.
 #ifndef RT_MARK

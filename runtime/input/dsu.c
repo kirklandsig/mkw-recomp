@@ -14,6 +14,9 @@
 // thread takes it with dsu_motion at its own 250 Hz. Never the game's thread. MKW_DSU and MKW_DSU_SERVER are live: the
 // socket closes when it is turned off and reopens at another address when the server changes.
 #include <math.h>
+#ifdef __ANDROID__
+#include <netinet/in.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

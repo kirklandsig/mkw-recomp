@@ -87,7 +87,7 @@ static int image_region(const Tex *e, const Region *g, const NVNcopyRegion *r, R
 int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd) {
     static volatile int32_t n_astc, n_ds;
     VkImageAspectFlags aspect;
-    if (e->f.astc_bw) {
+    if (e->f.astc_bw || e->f.bc) {
         log_limited(&n_astc, "ReadTexels of ASTC texture %#llx: the image holds decoded RGBA8; zeros returned",
                     (unsigned long long)e->pub.addr);
         return 0;
@@ -160,7 +160,7 @@ int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t *mem, 
     g = &gd;
     int rgb = e->f.expand_rgb, astc = e->f.astc_bw != 0, agpu = astc && vk_astc_gpu();
     size_t texels = (size_t)w * h, ib = agpu ? 0 : astc ? 4 : rgb ? (size_t)g->bpb / 3 * 4 : 0;
-    size_t slice = ib ? texels * ib : g->wb * g->hb;   // agpu: the raw blocks, decoded by vk_astc_record
+    size_t slice = e->f.bc ? vk_bc_size(&e->f, w, h) : ib ? texels * ib : g->wb * g->hb;   // agpu: the raw blocks, decoded by vk_astc_record
     // A write goes into the open upload batch, its staging freed with it, and leaves without waiting: the next
     // submission's part follows the batch in queue order. Waiting for each write (vk_upload_flush(1)) cost ~2.3 ms
     // apiece: 19 of the 22 s mkw --replay took to load the title capture's 8 155 GPU-only textures.
@@ -175,6 +175,8 @@ int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t *mem, 
         const uint8_t *m = mem + (size_t)z * g->img;
         if (agpu) {
             for (size_t y = 0; y < g->hb; y++) memcpy(s + y * g->wb, m + y * g->row, g->wb);
+        } else if (e->f.bc) {
+            vk_bc_decode(&e->f, m, (uint32_t)g->row, w, h, s);
         } else if (astc) {
             uint8_t *tight = malloc(g->wb * g->hb);
             for (size_t y = 0; y < g->hb; y++) memcpy(tight + y * g->wb, m + y * g->row, g->wb);

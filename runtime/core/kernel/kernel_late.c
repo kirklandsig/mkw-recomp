@@ -97,7 +97,7 @@ static void late_report(void) {
     size_t n = 0;
     qsort(sites, SITES, sizeof *sites, by_ns);
     for (int i = 0; i < TOP && sites[i].ns && n < sizeof list; i++) {
-        const char *at = rt_guest_name(0x7000000000ull + sites[i].guest, name, sizeof name), *p = strchr(at, '(');
+        const char *at = rt_guest_name(0x2000000000ull + sites[i].guest, name, sizeof name), *p = strchr(at, '(');
         int len = p ? (int)strcspn(p + 1, ")") : (int)strlen(at);
         n += (size_t)snprintf(list + n, sizeof list - n, "%s%.*s %.0f (%u, %.0f at %u)", n ? ", " : "", len,
                               p ? p + 1 : at, sites[i].ns / 1e6, sites[i].frames, sites[i].most / 1e6, sites[i].where);
@@ -163,7 +163,7 @@ static int fns_build(void) {
     for (int i = 0; i < n; i++)
         for (uint64_t k = 0; k < m[i].count; k++)
             fns[nfns++] = (FnAt){(uint32_t)((uintptr_t)m[i].fns[k] - fn_lo),
-                                 (uint32_t)(m[i].addrs[k] - 0x7000000000ull)};
+                                 (uint32_t)(m[i].addrs[k] - 0x2000000000ull)};
     qsort(fns, nfns, sizeof *fns, by_host);
     return 1;
 }

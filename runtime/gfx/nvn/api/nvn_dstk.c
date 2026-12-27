@@ -11,7 +11,7 @@
 #include "nvn_api.h"
 #include "platform/platform.h"
 
-#define MAIN_BASE 0x7000000000ull
+#define MAIN_BASE 0x2000000000ull
 #define DEPTH 6
 #define NSLOT 4096
 #define STACK_SPAN (8ull << 20)   // a frame pointer this far above sp is taken as off the stack

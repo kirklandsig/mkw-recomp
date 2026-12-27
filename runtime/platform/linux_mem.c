@@ -108,6 +108,160 @@ void ps_set(uint64_t addr, uint64_t n, uint8_t v) {   // linux_int.h
     if (addr < PS_LIMIT) memset(pstate + addr / PG, v, (size_t)((n + PG - 1) / PG));
 }
 
+// ---- the write watch by faults, for a kernel without userfaultfd's asynchronous write protection (Linux before 6.7; on
+// AArch64 the write protection itself came with 6.10): a query protects the pages it reports as written, and the first
+// write to one faults in the writing thread, whose handler makes the page writable and notes it. ~1 200 pages a race
+// frame are written and asked for. A page that keeps faulting (WF_HEAT times) stays writable and is reported as written
+// for the next WF_HOT_N queries over it: the copy of 4 KiB its reader makes in vain costs a tenth of a fault. The signal
+// comes to wf_signal before any other handler of the process (Android's runtime puts its own in front of sigaction's).
+enum { WF_NEW, WF_CLEAN, WF_WRITTEN, WF_HOT };   // from WF_HOT on: hot, with that many queries left
+#define WF_HEAT 3
+#define WF_HOT_N 48
+static int wf_on, wf_live, wf_held;   // wf_live: its signal handler is in place
+static uint8_t *wf_state, *wf_heat;   // a WF_* and the faults taken, per guest page
+static PlatMutex wf_lock = PLAT_MUTEX_INIT;   // exclusive: a query protecting; shared: a fault, or another writer's notice
+static uint64_t wf_faults;
+
+typedef struct { void *fn; unsigned long flags; void *restorer; uint64_t mask; } KernelSigaction;
+static KernelSigaction wf_next;   // the handler that was the kernel's until now
+
+static int wf_protect(uint64_t addr, uint64_t n, int on) {
+    return !mprotect((void *)(uintptr_t)addr, n, on ? PROT_READ : PROT_READ | PROT_WRITE);
+}
+
+// Opens the page at a. The process may have no mapping left to split (vm.max_map_count): a wider piece then.
+static int wf_open_page(uint64_t a) {
+    for (uint64_t n = PG; n <= 1ull << 30; n *= 16) {
+        const uint64_t lo = a & ~(n - 1);
+        uint64_t x = a, y = a + PG;
+        while (x > lo && pstate[x / PG - 1] == PS_RW) x -= PG;
+        while (y < lo + n && pstate[y / PG] == PS_RW) y += PG;
+        if (!wf_protect(x, y - x, 0)) continue;
+        for (uint64_t i = x / PG; i < y / PG; i++)
+            if (wf_state[i] == WF_CLEAN) __atomic_store_n(&wf_state[i], WF_WRITTEN, __ATOMIC_RELEASE);
+        return 1;
+    }
+    return 0;
+}
+
+static int wf_fault(uint64_t a) {   // 1: a page of ours, writable now
+    static _Thread_local uint64_t last, times;
+    if (!wf_on || a >= PS_LIMIT || pstate[a / PG] != PS_RW) return 0;
+    a &= ~(PG - 1);
+    times = a == last ? times + 1 : 0, last = a;
+    if (times > 100000) return 0;   // not a matter of ours after all
+    uint8_t *st = &wf_state[a / PG];
+    if (__atomic_load_n(st, __ATOMIC_ACQUIRE) != WF_CLEAN) return 1;   // another thread's fault opened it
+    plat_mutex_lock_shared(&wf_lock);
+    int ok = 1;
+    if (__atomic_load_n(st, __ATOMIC_ACQUIRE) == WF_CLEAN) {
+        ok = wf_open_page(a);
+        if (ok && ++wf_heat[a / PG] >= WF_HEAT) __atomic_store_n(st, WF_HOT + WF_HOT_N, __ATOMIC_RELEASE);
+    }
+    plat_mutex_unlock_shared(&wf_lock);
+    __atomic_fetch_add(&wf_faults, 1, __ATOMIC_RELAXED);
+    return ok;
+}
+
+static void wf_signal(int sig, siginfo_t *si, void *uc) {
+    const int err = errno;
+    const int ours = wf_fault((uint64_t)(uintptr_t)si->si_addr);
+    errno = err;
+    if (ours) return;
+    if (wf_next.fn == (void *)SIG_DFL || wf_next.fn == (void *)SIG_IGN) signal(sig, SIG_DFL);
+    else ((void (*)(int, siginfo_t *, void *))wf_next.fn)(sig, si, uc);
+}
+
+static void wf_start(void) {
+    void *p = kernel_page_size() != PG ? MAP_FAILED
+                                       : mmap(NULL, 2 * PS_LIMIT / PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return;
+    wf_state = p, wf_heat = wf_state + PS_LIMIT / PG, wf_on = 1;
+}
+
+// After every other handler of SIGSEGV is in place (guest_native.c gn_install).
+void plat_ww_signal(void) {
+    KernelSigaction sa = {.fn = (void *)wf_signal, .flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER};
+    if (!wf_on) return;
+    wf_live = !syscall(SYS_rt_sigaction, SIGSEGV, &sa, &wf_next, 8);
+    if (!wf_live) fprintf(stderr, "platform: no handler for the write watch\n");
+}
+
+int plat_ww_faults(void) { return wf_on; }
+uint64_t plat_ww_nfaults(void) { return __atomic_load_n(&wf_faults, __ATOMIC_RELAXED); }
+
+void plat_ww_dirty(uint64_t addr, uint64_t n) {
+    if (!wf_on || !n || addr >= PS_LIMIT) return;
+    const uint64_t end = addr + n < PS_LIMIT ? addr + n : PS_LIMIT;
+    for (uint64_t i = addr / PG, k; i <= (end - 1) / PG; i = k) {
+        k = i + 1;
+        if (__atomic_load_n(&wf_state[i], __ATOMIC_ACQUIRE) != WF_CLEAN) continue;
+        plat_mutex_lock_shared(&wf_lock);
+        while (k <= (end - 1) / PG && wf_state[k] == WF_CLEAN && pstate[k] == pstate[i]) k++;
+        if (pstate[i] != PS_RW || wf_protect(i * PG, (k - i) * PG, 0)) memset(wf_state + i, WF_WRITTEN, k - i);
+        plat_mutex_unlock_shared(&wf_lock);
+    }
+}
+
+void plat_ww_hold(int on) {
+    plat_mutex_lock(&wf_lock);
+    wf_held += on ? 1 : -1;
+    plat_mutex_unlock(&wf_lock);
+}
+
+static void wf_forget(uint64_t addr, uint64_t n) {   // pages given back, or mapped anew
+    if (wf_on && addr < PS_LIMIT) memset(wf_state + addr / PG, WF_NEW, (size_t)((n + PG - 1) / PG));
+}
+
+// The game (or a trap of memory.c) makes [addr, addr + n) writable: not the pages this watch keeps protected.
+static int wf_writable(uint64_t addr, uint64_t n) {
+    if (!wf_on || addr >= PS_LIMIT) return !mprotect((void *)(uintptr_t)addr, n, PROT_READ | PROT_WRITE);
+    int ok = 1;
+    plat_mutex_lock(&wf_lock);
+    for (uint64_t i = addr / PG, end = (addr + n + PG - 1) / PG, k; i < end; i = k) {
+        const int clean = wf_state[i] == WF_CLEAN;
+        for (k = i + 1; k < end && (wf_state[k] == WF_CLEAN) == clean;) k++;
+        ok &= !mprotect((void *)(uintptr_t)(i * PG), (k - i) * PG, clean ? PROT_READ : PROT_READ | PROT_WRITE);
+    }
+    plat_mutex_unlock(&wf_lock);
+    return ok;
+}
+
+uint64_t plat_ww_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
+    if (!wf_on) return UINT64_MAX;
+    if (!max || !n) return 0;
+    uint64_t got = 0, i = addr / PG, end = (addr + n + PG - 1) / PG;
+    int locked = 0;
+    while (i < end && got < max) {
+        if (!(i & 7) && i + 8 <= end) {
+            uint64_t w;
+            memcpy(&w, wf_state + i, 8);
+            if (w == 0x0101010101010101ull) { i += 8; continue; }
+        }
+        if (wf_state[i] == WF_CLEAN || pstate[i] < PS_NONE + PLAT_PROT_READ) { i++; continue; }
+        if (reset && !locked) {
+            plat_mutex_lock(&wf_lock), locked = 1;
+            continue;   // its state may have changed
+        }
+        if (wf_state[i] > WF_HOT) {
+            pages[got++] = i * PG;
+            if (reset) wf_state[i]--;
+            i++;
+            continue;
+        }
+        const uint8_t ps = pstate[i];
+        uint64_t k = i;
+        while (k < end && got < max && wf_state[k] != WF_CLEAN && wf_state[k] <= WF_HOT && pstate[k] == ps) {
+            if (wf_state[k] == WF_HOT && reset) wf_heat[k] = WF_HEAT - 1;   // looked at again: one fault makes it hot
+            pages[got++] = k++ * PG;
+        }
+        if (reset && !wf_held && (ps != PS_RW || wf_protect(i * PG, (k - i) * PG, 1))) memset(wf_state + i, WF_CLEAN, k - i);
+        i = k;
+    }
+    if (locked) plat_mutex_unlock(&wf_lock);
+    return got;
+}
+
 static void ww_open(void) {
     int fd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
     struct uffdio_api api = {.api = UFFD_API,
@@ -116,6 +270,7 @@ static void ww_open(void) {
         fprintf(stderr, "platform: no asynchronous userfaultfd write protection (%s): written memory is not tracked\n",
                 strerror(errno));
         if (fd >= 0) close(fd);
+        wf_start();
         return;
     }
     pm_fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
@@ -138,6 +293,7 @@ static void ww_open(void) {
 void ww_register(uint64_t addr, uint64_t n) {   // linux_int.h: the write watch over a fresh mapping of a reservation
     struct uffdio_register reg = {.range = {addr, n}, .mode = UFFDIO_REGISTER_MODE_WP};
     if (ww_fd >= 0) ioctl(ww_fd, UFFDIO_REGISTER, &reg);
+    wf_forget(addr, n);
 }
 
 int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
@@ -146,7 +302,7 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
         void *p = mmap(NULL, PS_LIMIT / PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         pstate = p == MAP_FAILED ? NULL : p;
     }
-    if (watch && ww_fd < 0 && pm_fd < 0) ww_open();
+    if (watch && ww_fd < 0 && pm_fd < 0 && !wf_on) ww_open();
     // Above the guest's window (the page marks table, RT_MARKS_BASE) a range has no page state (ps_set skips it); one
     // across PS_LIMIT is refused. Every start died on the marks table when only ranges below it were allowed.
     void *p = pstate && (addr + n <= PS_LIMIT || addr >= PS_LIMIT)
@@ -280,6 +436,7 @@ int plat_mem_commit(uint64_t addr, size_t n) {
         plat_mutex_unlock(&vm_lock);
         return ok;
     }
+    wf_forget(addr, n);
     if (mprotect((void *)(uintptr_t)addr, n, PROT_READ | PROT_WRITE)) return 0;
     ps_set(addr, n, PS_RW);
     return 1;
@@ -315,6 +472,7 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
         return ok;
     }
     if (madvise((void *)(uintptr_t)addr, n, MADV_DONTNEED) || mprotect((void *)(uintptr_t)addr, n, PROT_NONE)) return 0;
+    wf_forget(addr, n);
     ps_set(addr, n, PS_RESERVED);
     return 1;
 }
@@ -325,6 +483,7 @@ int plat_mem_drop(uint64_t addr, uint64_t n) {
     if (!plat_mem_unshare(addr, n)) return 0;
     uint64_t hp = plat_page_size(), lo = (addr + hp - 1) & ~(hp - 1), hi = (addr + n) & ~(hp - 1);
     if (hp == PG) lo = addr, hi = addr + n;
+    if (lo < hi) wf_forget(lo, hi - lo);
     return lo >= hi || madvise((void *)(uintptr_t)lo, hi - lo, MADV_DONTNEED) == 0;
 }
 
@@ -337,7 +496,7 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
         return ok;
     }
     int p = prot == PLAT_PROT_RW ? PROT_READ | PROT_WRITE : prot == PLAT_PROT_READ ? PROT_READ : PROT_NONE;
-    if (mprotect((void *)(uintptr_t)addr, n, p)) return 0;
+    if (prot == PLAT_PROT_RW ? !wf_writable(addr, n) : mprotect((void *)(uintptr_t)addr, n, p)) return 0;
     ps_set(addr, n, (uint8_t)(PS_NONE + prot));
     return 1;
 }
@@ -363,7 +522,14 @@ int plat_mem_poke(uint64_t addr, const void *src, size_t n) {
 }
 
 // Reads through the page protection, as plat_mem_poke writes: the runtime copying a page MKW_EARLY_READ watches.
+// A shared page (plat_mem_share) through its own view: the kernel reads no dma-buf's pages for /proc/self/mem.
 int plat_mem_peek(void *dst, uint64_t addr, size_t n) {
+    for (const uint8_t *v; n && (v = plat_mem_shared_at(addr));) {
+        const size_t off = addr % PG, k = n < PG - off ? n : PG - off;
+        memcpy(dst, v + off, k);
+        dst = (uint8_t *)dst + k, addr += k, n -= k;
+    }
+    if (!n) return 1;
     int fd = self_mem();
     return fd >= 0 && pread(fd, dst, n, (off_t)addr) == (ssize_t)n;
 }
@@ -439,7 +605,7 @@ static int64_t scan_written(uint64_t at, uint64_t end, uint64_t lo, uint64_t hi,
 // again until a range that covers it whole resets it: an upload too many at worst, never a write missed.
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !n) return 0;
-    if (ww_fd < 0) return UINT64_MAX;
+    if (ww_fd < 0) return wf_live ? plat_ww_written(addr, n, pages, max, reset) : UINT64_MAX;
     const uint64_t hp = plat_page_size(), end = addr + n;
     const uint64_t a0 = addr & ~(hp - 1), a1 = (addr + hp - 1) & ~(hp - 1);   // the head's host page, the body's start
     const uint64_t b1 = (end + hp - 1) & ~(hp - 1), b0 = end & ~(hp - 1);      // the tail's host page, the body's end
@@ -452,6 +618,33 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
     if ((got = scan_written(a1, b0, a1, b0, pages, max, (uint64_t)got, reset)) < 0) return UINT64_MAX;
     if (b0 < b1 && (got = scan_written(b0, b1, b0, end, pages, max, (uint64_t)got, 0)) < 0) return UINT64_MAX;
     return (uint64_t)got;
+}
+
+// /proc/self/pagemap's entry of each page (bit 63 present, 62 swapped out; the frame numbers read as zero): a kernel
+// before 6.7 has no PAGEMAP_SCAN. A page only ever read (the zero page) counts as populated here.
+static uint64_t populated_entries(uint64_t addr, uint64_t n, uint64_t (*runs)[2], uint64_t max) {
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return UINT64_MAX;
+    static _Thread_local uint64_t e[4096];
+    uint64_t nr = 0;
+    for (uint64_t a = addr, end = addr + n; a < end;) {
+        size_t want = (end - a) / PG < 4096 ? (size_t)((end - a) / PG) : 4096;
+        ssize_t got = pread(fd, e, want * 8, (off_t)(a / PG * 8));
+        if (got <= 0) {
+            nr = UINT64_MAX;
+            break;
+        }
+        for (size_t k = 0; k < (size_t)got / 8; k++, a += PG) {
+            if (!(e[k] >> 62) && !plat_mem_shared_at(a)) continue;   // a dma-buf's pages read as holes here
+            if (nr && runs[nr - 1][1] == a) runs[nr - 1][1] += PG;
+            else if (nr == max) {
+                close(fd);
+                return nr;
+            } else runs[nr][0] = a, runs[nr][1] = a + PG, nr++;
+        }
+    }
+    close(fd);
+    return nr;
 }
 
 uint64_t plat_mem_populated(uint64_t addr, uint64_t n, uint64_t (*runs)[2], uint64_t max) {
@@ -469,7 +662,7 @@ uint64_t plat_mem_populated(uint64_t addr, uint64_t n, uint64_t (*runs)[2], uint
                                   .category_mask = PAGE_IS_PFNZERO,
                                   .category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED};
         long k = ioctl(fd, PAGEMAP_SCAN, &arg);
-        if (k < 0) return UINT64_MAX;
+        if (k < 0) return got ? UINT64_MAX : populated_entries(addr, n, runs, max);
         for (long i = 0; i < k && got < max; i++) {
             uint64_t s0 = r[i].start > addr ? r[i].start : addr, s1 = r[i].end < end ? r[i].end : end;
             if (s0 >= s1) continue;
@@ -530,6 +723,9 @@ static _Thread_local PlatCrash guard_why;
 
 static void fault_handler(int sig, siginfo_t *si, void *uc) {
     ucontext_t *u = uc;
+#if defined(__aarch64__) && defined(__ANDROID__)
+    gn_signal((uint64_t)UC_PC(u));
+#endif
     long err = fault_err(u);
     if (sig == SIGSEGV && watch_fn && (err & 2) &&
         watch_fn((uint64_t)(uintptr_t)si->si_addr, (uint64_t)UC_PC(u)))
@@ -558,7 +754,7 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     if (in_module && dladdr((void *)plat_crash_hook, &self)) {
         ours_exe = at.dli_fbase == self.dli_fbase;
         const char *base = at.dli_fname ? strrchr(at.dli_fname, '/') : NULL;
-        ours_game = base && !strcmp(base + 1, "mkwgame.so");
+        ours_game = base && strstr(base + 1, "mkwgame.so");
     }
     if (crash_fn && (!in_module || ours_exe || ours_game)) {
         PlatCrash c = {sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
@@ -630,6 +826,23 @@ void plat_crash_hook(void (*fn)(const PlatCrash *c)) {
     fault_install();
 }
 
+#if defined(__aarch64__)
+#include <linux/membarrier.h>
+void plat_store_fence_all(void) {
+    static int how;   // 0 not known, 1 the process's threads alone, 2 every processor (slow), 3 none
+    if (!__atomic_load_n(&how, __ATOMIC_ACQUIRE)) {
+        int h = !syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0) ? 1
+              : !syscall(SYS_membarrier, MEMBARRIER_CMD_GLOBAL, 0) ? 2 : 3;
+        fprintf(stderr, "platform: membarrier %s\n", h == 1 ? "private expedited" : h == 2 ? "global" : "missing");
+        __atomic_store_n(&how, h, __ATOMIC_RELEASE);
+    }
+    if (how == 1) syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0);
+    else if (how == 2) syscall(SYS_membarrier, MEMBARRIER_CMD_GLOBAL, 0);
+}
+#else
+void plat_store_fence_all(void) {}
+#endif
+
 int plat_shadow_stack(unsigned *flags) { (void)flags; return -1; }
 
 int plat_start_again(void) {
@@ -644,7 +857,9 @@ int plat_start_again(void) {
     argv[argc] = NULL;
     fflush(stdout);
     fflush(stderr);
+#ifndef __ANDROID__   // an app's process is app_process64: it cannot become itself again
     execv("/proc/self/exe", argv);
+#endif
     fprintf(stderr, "re-running the process failed (%s)\n", strerror(errno));
     return -1;
 }

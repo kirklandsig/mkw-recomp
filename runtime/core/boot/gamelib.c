@@ -23,8 +23,13 @@ static const char *check(const RtGame *g) {
 static const RtGame *load_library(const char **why) {
     char path[PLAT_PATH_MAX * 2];
     *why = "the game files are not set up";
+#ifdef __ANDROID__   // nothing loads from the shared storage: the app's library folder, or its private files (HOME)
+    snprintf(path, sizeof path, "%s/lib%s", getenv("HOME"), RT_GAME_LIB);
+    if (!plat_file_exists(path)) snprintf(path, sizeof path, "lib%s", RT_GAME_LIB);
+#else
     snprintf(path, sizeof path, "%s/%s", cfg_game_dir(), RT_GAME_LIB);
     if (!plat_file_exists(path)) return NULL;
+#endif
     void *lib = plat_lib_open(path);
     const RtGame *(*entry)(void) = lib ? (const RtGame *(*)(void))plat_lib_sym(lib, RT_GAME_ENTRY) : NULL;
     const RtGame *g = entry ? entry() : NULL;

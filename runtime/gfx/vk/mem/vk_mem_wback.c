@@ -208,6 +208,12 @@ void vk_mem_gpu_pending(uint64_t addr, uint64_t size) {
 }
 
 void vk_gpu_written(uint64_t addr, uint64_t size) {
+    if (zc_nc && size) {
+        plat_mutex_lock_shared(&pool_lock);
+        const pidx_ent *e = pidx_find(&pool_index, addr, size);
+        if (e && ((PoolRec *)e->buf)->zc) zc_inval(addr, addr + size);
+        plat_mutex_unlock_shared(&pool_lock);
+    }
     if (shadow_live && size) {
         plat_mutex_lock_shared(&pool_lock);
         const pidx_ent *e = pidx_find(&pool_index, addr, size);

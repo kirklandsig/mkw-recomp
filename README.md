@@ -1,3 +1,44 @@
+# Mario Kart World on Android: native port for the Anbernic RG557 and MediaTek Dimensity 8000 series
+
+*Mario Kart World* (Switch 2) running **natively, without an emulator**, on Android handhelds with a MediaTek Dimensity 8000-series
+chip and Mali graphics. It is a fork of [mkw-recomp](https://github.com/adriadam10/mkw-recomp), tuned for the **Anbernic RG557
+(Dimensity 8300, Mali-G615)**.
+
+> **Work in progress.** Races run at 29-30 fps on the RG557 at 960x540, but characters look too dark in the shade, long sessions can
+> run out of memory, and controls, sound and saving are barely tested. Read the [known problems](android/README.md#known-problems) first.
+> There is no APK to download: it would contain the game. You build it from your own dump.
+
+**[Build it and try it](android/README.md)** · [Report a problem](https://github.com/kirklandsig/mkw-recomp/issues) ·
+[The main project, for PC](https://github.com/adriadam10/mkw-recomp)
+
+## Which devices
+
+Only the RG557 has been tested. The rest of this table is what the chips' specifications suggest, not a result.
+
+| Chip | Cores | Graphics | State |
+|---|---|---|---|
+| **Dimensity 8300** (Anbernic RG557) | Cortex-A715 + A510 | Mali-G615 MC6 | **Tested**: about 30 fps at 540p, 24 karts |
+| Dimensity 8350 | Cortex-A715 + A510 | Mali-G615 MC6 | Not tested; nearly the same chip |
+| Dimensity 8400 | Cortex-A725 | Mali-G720 MC7 | Not tested; newer graphics |
+| Dimensity 8000, 8100, 8200 | Cortex-A78 + A55 | Mali-G610 MC6 | Not tested; slower, older graphics |
+
+Whatever the chip, it needs **12 GB of memory**, Android 13 or newer and a Vulkan 1.3 driver. The code is built for ARMv8.2, which
+all of these have. If you try one of the others, please [say how it went](https://github.com/kirklandsig/mkw-recomp/issues).
+
+## What is tuned for these chips
+
+- **The processor**: the game's own ARM code runs as it is, so nothing is emulated or translated on the CPU.
+- **Mali graphics**: textures and lightmaps are converted to formats Mali has, geometry work is batched so the tile-based GPU
+  does not reload its targets, and the shader compiler gets the memory it needs.
+- **Shared memory**: the GPU reads the game's memory directly, without a second copy.
+- **The 60 Hz screen**: each frame is timed to the refresh it belongs to, so 30 fps looks even.
+
+[android/README.md](android/README.md) has the measurements, the build steps and how each part works.
+
+---
+
+*Below is the main project's own README. Its downloads and status are for PC, not for this Android port.*
+
 <p align="center"><img src="docs/images/logo.svg" width="128" alt="mkw-recomp logo"></p>
 
 <h1 align="center">mkw-recomp</h1>
@@ -223,6 +264,7 @@ Everything generated goes to `build/`, never to git.
 | Folder | Contents |
 |---|---|
 | [recomp/](recomp/README.md) | The generator: AArch64 → C |
+| [android/](android/README.md) | The Android port, work in progress: build scripts, the app |
 | [runtime/](runtime/README.md) | What plays the console: kernel, memory, SDK replacements, NVN2 over Vulkan, audio, input, menus, launcher |
 | [sm86/](sm86/README.md) | The shader translator: SM86 SASS → GLSL → SPIR-V |
 | [i18n/](i18n/README.md) | Menu, start screen and setup texts in every language (gettext `.po`) |

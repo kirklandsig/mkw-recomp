@@ -2,7 +2,10 @@
 // core, the fast cores of a hybrid CPU, the recording chunks by L3, and the submit and present threads. Split from
 // vk_backend.c (03/12/2026), which had grown past 1200 lines.
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
+#include "cfg.h"
 #include "host.h"
 #include "vk.h"
 #include "vk_exec.h"
@@ -63,7 +66,14 @@
 // a slow core for want of fast ones (#497) it stays off: 0.1.12's split, the one measured there. Off on Windows until measured
 // there: its scheduler places threads by their activity, and the process's placement would also hold the background
 // threads (plat_thread_background does nothing there).
+#ifdef __ANDROID__
+// A phone's big.LITTLE: the slow cores do about a quarter of a fast one's work. Dimensity 8300 (4 Cortex-A715 at 3.2 GHz,
+// 4 A510 at 2.2), a Grand Prix at 540 lines, in-run A/B in 4 s blocks: 105 ms a frame (medians) with the threads on every
+// core, where 47 % of their time went to the slow ones, 74 on the four fast (26/12/2026).
+#define FAST_CORES_MIN 4
+#else
 #define FAST_CORES_MIN 8
+#endif
 // MKW_SUBMIT_APART (default 1; 0 the old placement; "ab" in the B blocks only): the threads "vk submit" and "vk present"
 // with the frame's threads, not on the replay thread's processor. On Linux a thread starts on its creator's
 // processors, and both are started by the replay thread after it has pinned itself (the first part to defer, the
@@ -136,6 +146,9 @@ static int frame_prio(uint64_t all) {
 #if defined(_WIN32)
         // all is 0 when the process spans processor groups: Windows gives no mask over 64 processors
         mode = rt_knob("FRAME_PRIO", all && __builtin_popcountll(all) <= FRAME_PRIO_CPUS ? "1" : "0");
+#elif defined(__ANDROID__)   // the frame's threads share 4 fast cores with some 160 others
+        (void)all;
+        mode = rt_knob("FRAME_PRIO", "1");
 #else
         (void)all;
         mode = rt_knob("FRAME_PRIO", "0");
@@ -146,14 +159,56 @@ static int frame_prio(uint64_t all) {
     }
     int want = RT_KNOB_ON(mode);
     if (want != on) {
+#ifdef __ANDROID__   // the replay thread, and what it hands its commands to, before the chunk threads
+        vk_exec_par_priority(want ? PLAT_PRIO_ABOVE_NORMAL : PLAT_PRIO_NORMAL);
+        PlatThread *h[2] = {vk_rec_thread(), vk_sync_submit_thread()};
+        for (int i = 0; i < 2; i++)
+            if (h[i]) plat_thread_set_priority(h[i], want ? PLAT_PRIO_HIGHEST : PLAT_PRIO_NORMAL);
+#else
         vk_exec_par_priority(want ? PLAT_PRIO_HIGHEST : PLAT_PRIO_NORMAL);
+#endif
         on = want;
         replay_prio(on || prio_held);
     }
     return on;
 }
 
+// MKW_CPU_FLOOR (default 512 on Android, else 0; 0-1024, a share of the fastest core's work; "ab:N[,M]": N in the B blocks, M in the A ones): the frame's threads ask for at
+// least this clock while they run. A phone's governor follows how busy each core is, and this frame is a chain of short
+// tasks over many threads that leaves every core part idle: Dimensity 8300, the game's own code native, a Grand Prix:
+// 1.86 GHz on average over the process's threads on cores of 3.2, against 2.47 with the lifted code's heavier load, and
+// so 77 ms a frame against 61 with 0.7 of the cycles (26/12/2026).
+static void cpu_floor(void) {
+    static int mode = -1, util, util_a, cur = -1;
+    static unsigned tick;
+#ifdef __linux__
+    if (mode < 0) {
+        const char *e = cfg_get("MKW_CPU_FLOOR");
+#ifdef __ANDROID__
+        if (!e || !*e) e = "512";   // in-run A/B on that phone: 74.4 ms a frame without, 54.7 with 1024; 512 the same, 10 degrees cooler
+#endif
+        mode = e && !strncmp(e, "ab:", 3) ? 2 : e && atoi(e) > 0;
+        if (mode == 2 && strchr(e, ',')) util_a = atoi(strchr(e, ',') + 1);
+        util = mode ? atoi(e + (mode == 2 ? 3 : 0)) : 0;
+        if (util > 1024) util = 1024;
+        if (mode) rt_log("vk: the frame's threads at a clock floor of %d/1024%s (MKW_CPU_FLOOR)", util, mode == 2 ? " in the B blocks" : "");
+    }
+    if (!mode) return;
+    const int want = RT_KNOB_ON(mode) ? util : util_a;
+    if (want == cur && ++tick % 300) return;   // threads started by a background one since
+    if (want != cur || want) {
+        const int n = plat_process_util_min(want);
+        if (cur < 0) rt_log("vk: the clock floor on %d threads", n);
+        if (!n) mode = 0;
+    }
+    cur = want;
+#else
+    (void)mode, (void)util, (void)cur, (void)tick;
+#endif
+}
+
 void vk_replay_place(void) {
+    cpu_floor();
     static int mode = -1, fmode = 0, smode = 0, lmode = 0, lsib = 1, applied = 0, placed = 0, c = -1, nchunk = -1;
     static int cmode = 0, cplaced = 0, tick = 0, pmode = 0;
     static uint64_t all, own, fast, first, l3, crest;

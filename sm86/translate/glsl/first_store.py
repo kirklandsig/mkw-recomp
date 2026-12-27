@@ -22,7 +22,7 @@ For indirect dispatches the shader tests the original grid dimensions in c0 befo
 
 import re
 
-FIRST_STORE_ID = 0x7FF0  # above the SCU/SCV ids (2k, 2k + 1) a program can have
+FIRST_STORE_ID = 0x7F0  # above the SCU/SCV ids (2k, 2k + 1) a program can have
 
 _ASSIGN = re.compile(r"^(u?r\d+) = ([^;]+);$")
 _PRED_NE = re.compile(r"^(p\d+) = \(\((r\d+)\) != \(0u\)\) && true;$")

@@ -4,6 +4,10 @@
 // with libvpx, through the player's call sequence: image pools, slots, Submit, Acquire, a sync point event, the frame's
 // properties and its NV12 picture. H.264, AV1 and VP8 stop with a named fatal (child processes, ov_probe.c). Sockets
 // (ov_socket.c) send and receive datagrams over the host's loopback.
+#ifdef __ANDROID__   // the Android build has no VP9 encoder: --probe-services leaves these out
+#include "ov_probe.h"
+void probe_mkw_services(void) {}
+#else
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -459,3 +463,4 @@ void probe_mkw_services(void) {
     probe_codec();
     probe_socket();
 }
+#endif

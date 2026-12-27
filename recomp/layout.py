@@ -14,7 +14,7 @@ from pathlib import Path
 
 from nso import Nso
 
-FIRST_BASE = 0x7000000000
+FIRST_BASE = 0x2000000000
 ALIGN = 0x200000
 ADDRESS_LIMIT = 1 << 39
 ORDER = ['main'] + [f'subsdk{i}' for i in range(10)] + ['sdk']

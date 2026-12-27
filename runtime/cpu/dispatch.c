@@ -11,6 +11,7 @@
 // locks or per-thread caches. Host (HLE) functions at addresses outside the modules live in a small hash table that
 // is also fixed at init; they are looked up only after the flat table misses.
 #include "dispatch.h"
+#include "guest_native.h"
 #include "host.h"
 #include "platform/platform.h"
 
@@ -109,6 +110,13 @@ void rt_register_host(uint64_t addr, GuestFn fn) {
         H.entry = fn;
         H.count++;
     }
+}
+
+int rt_host_addresses(uint64_t *out, int max) {   // guest_native.h
+    int n = 0;
+    for (int h = 0; h < HOST_CAP; h++)
+        if (g_host[h].addr && n < max) out[n++] = g_host[h].addr;
+    return n;
 }
 
 int rt_dispatch_override(uint64_t addr, GuestFn fn) {
@@ -233,7 +241,7 @@ void rt_dispatch_init(const RtModule *mods, int count) {
 
 GuestFn rt_dispatch_lookup(uint64_t pc) {
     uint64_t i = __builtin_rotateright64(pc - D.lo, 2);   // a misaligned pc lands far above D.slots
-    if (i < D.slots && D.slot[i]) return (GuestFn)(D.anchor + D.slot[i]);
+    if (i < D.slots && D.slot[i]) return gn_on ? gn_run : (GuestFn)(D.anchor + D.slot[i]);
     if (!g_ready) return NULL;
     uint64_t off = pc - RT_HOSTFN_BASE;
     if ((off & 15) == 0 && (off >> 4) < H.count) return H.entry;
@@ -279,6 +287,7 @@ void rt_dispatch(Cpu *c) {
     uint64_t i = __builtin_rotateright64(c->pc - D.lo, 2);
     uint32_t off = i < D.slots ? D.slot[i] : 0;
     if (__builtin_expect(!off, 0)) __attribute__((musttail)) return dispatch_slow(c);
+    if (gn_on) __attribute__((musttail)) return gn_run(c);
     GuestFn f = (GuestFn)(D.anchor + off);
     __attribute__((musttail)) return f(c);
 }

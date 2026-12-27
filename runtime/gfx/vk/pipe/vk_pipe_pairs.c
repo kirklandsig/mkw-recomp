@@ -309,7 +309,7 @@ void pairs_prewarm(void) {
     size_t nj = 0;
     stuck_load(path);
     plat_mutex_lock(&P.lock);
-    uint32_t cs_queued = 0, cs_stuck = 0;
+    uint32_t cs_queued = 0, cs_stuck = 0, cs_giant = 0;
     for (size_t i = 0; i < n; i++) {
         const GfxShader *vs, *fs, *vv, *fv;
         if (r[i].flags & PAIR_CS) {   // as a dispatch builds it (vk_exec_ops.c), with first_store_pre's two splits
@@ -321,6 +321,11 @@ void pairs_prewarm(void) {
             }
             if (!cs || gfx_shader_stage(cs) != GFX_STAGE_CS) {
                 dropped++;
+                continue;
+            }
+            uint64_t words = 0;
+            if (vk_ctx()->props.vendorID == 0x13b5 && gfx_shader_spirv(cs, &words) && words > CS_MALI_WORDS) {
+                cs_giant++;
                 continue;
             }
             int heavy = cs_barriers(cs) >= CS_HEAVY_BARRIERS;
@@ -376,6 +381,7 @@ void pairs_prewarm(void) {
             else jobs[nj++] = (PairJob){.kind = JOB_CS, .cs = mesh_cs[i],
                                         .heavy = cs_barriers(mesh_cs[i]) >= CS_HEAVY_BARRIERS}, cs_queued++;
         }
+    if (cs_giant) rt_log("vk_pipeline: pairs prewarm: %u giant compute programs left out", cs_giant);
     plat_mutex_unlock(&P.lock);
     // The heavy compute jobs last, in their order: what the driver does not finish is then the queue's end, and a stall
     // learns all of it at once (below) instead of a thread's worth a start (#1067: 12, 24, 27 of 30)

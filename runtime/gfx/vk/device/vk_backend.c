@@ -466,7 +466,9 @@ static void present_main(void *arg) {
             plat_mutex_lock(&pl);
             continue;
         }
-        frame_jit_slack(j.at, ready_slack(nf ? first : j.at, f));   // MKW_LOW_LATENCY (core/boot/frame_jit.c)
+        // MKW_DISPLAY_TIME: the picture goes to the display now, with the refresh it is for, and the slack is measured after
+        const int named = !nf && !(menu_fps_target() && !rdoc_active() && menu_fps_active()) && vk_present_at_refresh();
+        if (!named) frame_jit_slack(j.at, ready_slack(nf ? first : j.at, f));   // MKW_LOW_LATENCY (core/boot/frame_jit.c)
         for (int k = 1; k < nf; k++) {
             wait_until(first + (uint64_t)(k - 1) * step);
             uint64_t rfx = vk_rfx_oob_present_start(j.frame);
@@ -483,14 +485,17 @@ static void present_main(void *arg) {
             target = last_menu_ns ? last_menu_ns + period : t0;
         }
         if (!nf && !m_active) target = game_flip_time(target);
+        if (named) target = 0;
         wait_until(target);
         if (!nf && !m_active) present_ready(target, f);   // MKW_PRESENT_READY: immediate presents of finished frames, spaced
         uint64_t t1 = kern_now_ns();
         vk_al_present(j.frame);   // AMD Anti-Lag 2: the present stage of the game's own picture (vk_antilag.c)
         uint64_t pid = vk_rfx_present_start(j.frame);   // Reflex: the game frame's present carries its id
         if (!pid) pid = vk_present_game_id(j.frame);   // (or the vblank phase's measure does)
+        vk_present_flip_slot(nf || m_active ? 0 : j.at);   // MKW_DISPLAY_TIME
         vk_lat_flip(j.at, nf <= 1, 1, vk_present_flip_id(pid));   // MKW_LATENCY: the game's own picture
         vk_rfx_present_end(pid);
+        if (named) frame_jit_slack(j.at, ready_slack(j.at, f));
         last_menu_ns = m_active ? t1 : 0;
         // MKW_TRACE=present: one line per present: the host present's interval, the interval of the game's present
         // calls (when the host present went out before back-edge pacing), the wait and how far past its target it went;
@@ -754,6 +759,7 @@ static void replay_main(void *arg) {
             vk_usnap_take_use(it.take);
             uint64_t f = submit_sync(it.h, it.n);
             vk_usnap_take_use(NULL);   // frees it if the recording did not begin with it
+            vk_texture_read_ahead_small(f);
             vk_tex_reg_limit = 0;
             vk_tl_replay(it.value, 1);
             if (f != it.value)

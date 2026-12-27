@@ -199,7 +199,7 @@ static void state_reset(VkExec *ex) {
     ex->st_vmask[0] = ex->st_vmask[1] = ex->st_wmask[0] = ex->st_wmask[1] = 0xff;
     ex->depth_range[1] = 1.0f;
     vk_pipe_state_defaults(&ex->pipe);
-    ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1;
+    ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1, ex->owed = 0;
     ex->pend_clr_mask = 0;
 }
 
@@ -232,8 +232,14 @@ uint64_t dc_cnt[4];
 
 // The layouts of the next pass (or GENERAL, for a barrier outside passes): the feedback-layout targets want and the
 // depth target in the optimal layout dwant (VK_NULL_HANDLE: none); every other image is in GENERAL outside its pass.
-static void barrier_to(VkExec *ex, const VkImage *want, const VkImageAspectFlags *wasp, int nwant, int pass, VkImage dwant,
+// kind: what waits (MKW_BARRIER_STAGES): everything, the pass about to begin, a dispatch, a dispatch for compute alone.
+enum { BK_ALL, BK_PASS, BK_CS, BK_CS_CS };
+#define FRAGMENT_STAGES (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | \
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+#define COMPUTE_WROTE (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT)
+static void barrier_to(VkExec *ex, const VkImage *want, const VkImageAspectFlags *wasp, int nwant, int kind, VkImage dwant,
                        VkImageAspectFlags dasp) {
+    const int pass = kind == BK_PASS;
     vk_exec_pass_end(ex);
     VkImageMemoryBarrier2 ib[20];
     uint32_t n = 0;
@@ -266,21 +272,92 @@ static void barrier_to(VkExec *ex, const VkImage *want, const VkImageAspectFlags
     }
     if (pass && !n && pass_nobarrier && RT_KNOB_ON(pass_nobarrier)) return;
     vk_exec_frame.fb_layouts += n;
+    ex->owed = 0;
+    const int narrow = pass ? ph_narrow() : 0, cs = kind >= BK_CS, was = cs ? ph_compute_begin(ex) : 0;
+    const VkPipelineStageFlags2 dst = narrow ? FRAGMENT_STAGES
+                                      : cs   ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+                                             : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    for (uint32_t i = 0; i < n; i++) ib[i].dstStageMask = dst;
+    if (narrow == 3) {   // on its own: in one command a driver may make everything wait for everything
+        const VkMemoryBarrier2 cb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = COMPUTE_WROTE,
+                                     .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                     .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+        const VkDependencyInfo cd = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &cb};
+        vkCmdPipelineBarrier2(ex->cb, &cd);
+        ex->recorded++;
+    }
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                           .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .srcStageMask = kind == BK_CS_CS ? COMPUTE_WROTE : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
-                           .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .dstStageMask = dst,
                            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb,
                            .imageMemoryBarrierCount = n, .pImageMemoryBarriers = ib};
     vkCmdPipelineBarrier2(ex->cb, &di);
-    ex->barrier_at = ++ex->recorded;
+    ex->recorded++;
+    if (cs) {   // the other stages have not waited: the next pass gets its own barrier
+        ph_compute_end(ex, was);
+        return;
+    }
+    if (!narrow) ex->barrier_at = ex->recorded;
     if (!pass) ph_barrier(ex);   // before a pass: ph_pass_begin
 }
 
 void vk_exec_barrier(VkExec *ex) {
     if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
-    barrier_to(ex, NULL, NULL, 0, 0, VK_NULL_HANDLE, 0);
+    barrier_to(ex, NULL, NULL, 0, BK_ALL, VK_NULL_HANDLE, 0);
+}
+
+void vk_exec_barrier_cs(VkExec *ex, int from_cs) {
+    if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
+    barrier_to(ex, NULL, NULL, 0, !ph_stages_on() ? BK_ALL : from_cs && !ex->owed ? BK_CS_CS : BK_CS, VK_NULL_HANDLE, 0);
+}
+
+// MKW_BARRIER_MERGE (default 0; 1; "ab"): a barrier of the game's inside a pass waits for the next draw
+// (VkExec.owed). When that goes to the same targets and touches nothing the pass wrote (vk_exec_draw.c held_conflict),
+// the pass goes on and the barrier is not recorded; anything else gets it. Why: the game draws its ground decals one by
+// one with a barrier between them, 68 passes of one draw each over the same 480x270 colour and depth in a race frame
+// (Shy Guy Bazaar), and a tile-based GPU writes both out and reads them back at every one. Off: it was one draw a frame and no gain measured
+// (those passes were mesh draws, MKW_MESH_AHEAD), and targets are told apart by image while the game's share memory.
+static int barrier_merge(void) {
+    static int mode = -1;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (m < 0) {
+        m = rt_knob("BARRIER_MERGE", "0");
+        if (vk_ctx()->feedback == VK_FEEDBACK_OFF) m = 0;   // nothing then tells a draw that samples its own targets
+        if (m) rt_log("vk: passes go on over the game's barriers no draw of theirs needs%s (MKW_BARRIER_MERGE)", m == 2 ? " (in the B blocks)" : "");
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+    }
+    return RT_KNOB_ON(m);
+}
+
+// The game's barrier: recorded now, or left to the pass or dispatch that follows, which knows what has to wait.
+static void game_barrier(VkExec *ex) {
+    if (ex->in_pass && !ex->pend_clr_mask && barrier_merge() && ph_can_hold(ex)) {
+        ex->owed = 1;
+        return;
+    }
+    if (!ex->pend_clr_mask && !(ex->barrier_at == ex->recorded && !ex->in_pass)) {
+        vk_exec_pass_end(ex);
+        if (ph_owed(ex)) {
+            ex->owed = 1;
+            return;
+        }
+    }
+    vk_exec_barrier(ex);
+}
+
+// An owed barrier is recorded before anything but what asks for its own (passes, clears and dispatches) or records nothing.
+static void owed_barrier(VkExec *ex, uint32_t op) {
+    switch (op) {
+    case OP_BARRIER: case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND:
+    case OP_DRAW_MESH: case OP_DISPATCH: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM:
+    case OP_BIND_VBUF: case OP_BIND_UBO: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG:
+    case OP_PUSH_CONST: case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_STENCIL: case OP_POLY_OFFSET:
+    case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_WAIT_EVENT: case OP_DEPTH_CLAMP: case OP_RASTER_DISCARD: case OP_PRIM_RESTART:
+    case OP_COPY_STRIDE: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: return;
+    default: vk_exec_barrier(ex);
+    }
 }
 
 void vk_exec_pass_begin(VkExec *ex) {
@@ -308,7 +385,7 @@ void vk_exec_pass_begin(VkExec *ex) {
         else if (dt->img->depth_sampled) vk_exec_frame.dopt_sampled++;
         else if (!has_image(want, nwant, dt->image)) dwant = dt->image;
     }
-    barrier_to(ex, want, wasp, nwant, 1, dwant, dwant ? dt->img->aspect : 0);   // passes, clears, copies and dispatches see each other's results
+    barrier_to(ex, want, wasp, nwant, BK_PASS, dwant, dwant ? dt->img->aspect : 0);   // passes, clears, copies and dispatches see each other's results
     if (dwant) vk_exec_frame.dopt_passes++;
     ex->fbl_mask = fbl;
     ex->fb_dirty = 0;
@@ -395,6 +472,7 @@ void vk_exec_pass_end(VkExec *ex) {
     ex->recorded++;
     ex->in_pass = 0;
     ph_pass_end(ex);
+    if (ex->owed) ph_owe();
     vk_ind_read_pass_end(ex);
     if (vk_dump_armed) vk_dump_pass_end(ex);
     if (vk_rtstats_on && !split_ending) vk_rtstats_pass_end(ex);
@@ -528,7 +606,11 @@ static void maybe_split(VkExec *ex) {
         split_ns_b = ub > 0 ? (uint64_t)ub * 1000 : 0;
         int uf = cfg_int("MKW_SPLIT_US_FIRST");
         split_ns_first = uf > 0 ? (uint64_t)uf * 1000 : 0;
+#ifdef __ANDROID__   // a tile-based GPU stores and loads the pass's targets at each (vk_exec_par.c PAR_INPASS_DEF)
+        split_in_pass = rt_knob("SPLIT_IN_PASS", "0");
+#else
         split_in_pass = rt_knob("SPLIT_IN_PASS", gfx_replay_async() ? "1" : "0");
+#endif
         split_on = rt_knob("SPLIT", "1");
         rt_log("vk: replay command buffer split every %d draws %s, parts of at least %d us (a submission's first: %d "
                "draws, %d us)%s", split_n,
@@ -710,7 +792,7 @@ loaded:
     ex->eye = keep.eye, ex->eye_ahead = keep.eye_ahead, ex->hud = keep.hud, ex->st_node = keep.st_node, ex->st_open = keep.st_open;
     ex->cb = keep.cb, ex->fence = keep.fence, ex->recorded = keep.recorded, ex->in_pass = 0;
     ex->views = keep.views, ex->nviews = keep.nviews, ex->cap_views = keep.cap_views;
-    ex->barrier_at = keep.barrier_at, ex->last_dispatch = keep.last_dispatch, ex->clear_run_at = keep.clear_run_at;
+    ex->barrier_at = keep.barrier_at, ex->last_dispatch = keep.last_dispatch, ex->clear_run_at = keep.clear_run_at, ex->owed = keep.owed;
     ex->nclr = keep.nclr, memcpy(ex->clr, keep.clr, sizeof ex->clr);
     memcpy(ex->fbl_img, keep.fbl_img, sizeof ex->fbl_img), memcpy(ex->fbl_aspect, keep.fbl_aspect, sizeof ex->fbl_aspect);
     ex->nfbl = keep.nfbl, ex->fbl_mask = keep.fbl_mask, ex->fb_dirty = keep.fb_dirty, ex->fb_fs = NULL;
@@ -738,6 +820,7 @@ int vk_exec_op(VkExec *ex, const op_hdr *h) {
     int ptm = pt_on > 0 && vk_pt_op(h->op) && !ex->in_pass;   // MKW_PASS_TIMING: the op's GPU time, outside passes
     if (ptm) vk_pt_mark(ex->cb, 1u << 30 | h->op);
     int drew = 0;
+    if (ex->owed) owed_barrier(ex, h->op);
     if (vk_st_planned()) {   // 3D: what the left eye's walk did may serve both
         vk_st_note(ex, h->op, a);
         if (ex->eye == 2 && vk_st_skips(ex, h->op)) return 0;
@@ -748,7 +831,7 @@ int vk_exec_op(VkExec *ex, const op_hdr *h) {
     case OP_CLEAR_DS: clear_ds(ex, a); break;
     case OP_BARRIER: {   // #43: the GPU hung between marks, where only barriers and such were recorded
         uint32_t crumb = vk_crumb_op(ex->cb, "barrier", 0, 0);
-        vk_exec_barrier(ex);
+        game_barrier(ex);
         vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
         break;
     }
@@ -760,7 +843,7 @@ int vk_exec_op(VkExec *ex, const op_hdr *h) {
     case OP_DRAW: case OP_DRAW_IDX:   // MKW_REUSE: from the cache when an earlier submission recorded the same draw
         vk_exec_frame.draws_seen++, drew = 1;
         if (draw_skip_ceil()) break;
-        if (ru_on > 0 && ru_draw(ex, h->op, a)) { op_hit = OPX_HIT; break; }
+        if (ru_on > 0 && !ex->owed && ru_draw(ex, h->op, a)) { op_hit = OPX_HIT; break; }
         if (ru_cap) op_hit = OPX_CAP;
         vk_exec_op_draw(ex, h->op, a);
         if (ru_cap) ru_draw_end(ex);
@@ -863,7 +946,7 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
 void vk_exec_chunk_begin(VkExec *ex, const VkImage *seen_depth, int nseen) {
     ex->recorded = 0, ex->in_pass = 0, ex->dirty = VK_EXEC_DIRTY_ALL, ex->rt_resolved = 0;
     ex->views = NULL, ex->nviews = ex->cap_views = 0;
-    ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1;
+    ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1, ex->owed = 0;
     ex->pend_clr_mask = 0;
     ex->nfbl = 0, ex->fbl_mask = 0, ex->fb_dirty = 0, ex->fb_fs = NULL, ex->dopt_img = VK_NULL_HANDLE;
     dc_drop("a chunk"), DC.seen = seen_depth, DC.nseen = nseen;
@@ -957,7 +1040,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     ex->dirty = VK_EXEC_DIRTY_ALL;
     ex->rt_resolved = 0;   // images may have changed since the last command buffer
     ex->nviews = 0;
-    ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1;
+    ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1, ex->owed = 0;
     ex->pend_clr_mask = 0;
     dc_drop("a new submission");   // layers cleared ahead belong to the submission that cleared them
     ex->nfbl = 0, ex->dopt_img = VK_NULL_HANDLE;   // the previous command buffer ended with a full barrier: all in GENERAL

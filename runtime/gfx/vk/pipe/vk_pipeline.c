@@ -46,6 +46,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "cfg.h"
 #include "solid_spv.h"
@@ -810,7 +811,7 @@ static VkPipeline create_mesh(const VkPipeState *s, const GKey *k, const Layout 
                                        .pDynamicState = &dy, .layout = l->layout};
     VkPipelineCreationFeedbackCreateInfo fci;
     VkPipelineCreationFeedback fb;
-    pi.pNext = cache_feedback(&fci, &fb, pi.pNext);
+    pi.pNext = cache_feedback(&fci, &fb, pi.pNext, pi.stageCount);
     VkPipelineFragmentShadingRateStateCreateInfoKHR rate;
     pipeline_rate(&pi, &rate);
     uint64_t cid = cache_id_gkey(k);
@@ -952,6 +953,22 @@ void pipe_test_stall(const GfxShader *vs, const GfxShader *fs) {
     }
 }
 
+// MKW_PIPE_TRACE=1 (diagnosis): the shaders of a pipeline before its creation, and after one that took over 300 ms
+static void pipe_trace(const VkPipeState *s, int done, uint64_t ns) {
+    static int on = -1;
+    if (on < 0) on = cfg_get("MKW_PIPE_TRACE") != NULL;
+    if (!on || (done && ns < 300000000ull)) return;
+    float used, total, proc;
+    plat_mem_info(&used, &total, &proc);
+    const uint8_t *v = gfx_shader_key(s->vs), *f = s->fs ? gfx_shader_key(s->fs) : NULL;
+    uint64_t vw = 0, fw = 0;
+    gfx_shader_spirv(s->vs, &vw);
+    if (f) gfx_shader_spirv(s->fs, &fw);
+    rt_log("gfx build %s: vs %02x%02x%02x%02x%02x%02x%02x%02x %llu words fs %02x%02x%02x%02x%02x%02x%02x%02x %llu words, %.0f ms, process %.0f MB, thread %d",
+           done ? "end" : "start", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], (unsigned long long)vw, f ? f[0] : 0, f ? f[1] : 0,
+           f ? f[2] : 0, f ? f[3] : 0, f ? f[4] : 0, f ? f[5] : 0, f ? f[6] : 0, f ? f[7] : 0, (unsigned long long)fw, ns / 1e6, proc, (int)gettid());
+}
+
 VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l, uint32_t fs_off) {
     if (k->meshp) return create_mesh(s, k, l);
     pipe_test_stall(s->vs, s->fs);
@@ -1086,13 +1103,28 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
     if (vk_ctx()->has_exec_stats && cfg_get("MKW_SPEC_ISA")) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     VkPipelineCreationFeedbackCreateInfo fci;
     VkPipelineCreationFeedback fb;
-    pi.pNext = cache_feedback(&fci, &fb, pi.pNext);
+    pi.pNext = cache_feedback(&fci, &fb, pi.pNext, pi.stageCount);
     VkPipelineFragmentShadingRateStateCreateInfoKHR rate;
     pipeline_rate(&pi, &rate);
     uint64_t cid = cache_id_gkey(k);
     VkPipelineCache pc = cache_for(cid);
     uint64_t p0 = perf_begin();
+    pipe_trace(s, 0, 0);
+    uint64_t vs_words = 0;
+    gfx_shader_spirv(s->vs, &vs_words);
+    int giant = vk_ctx()->props.vendorID == 0x13b5 && vs_words > GIANT_WORDS;   // 3 GB and 25 s in Mali's compiler
+    static PlatMutex giant_lock = PLAT_MUTEX_INIT;
+    if (giant) {
+        plat_mutex_lock(&giant_lock);
+        rt_log("vk_pipeline: a vertex program of %llu words goes to the compiler", (unsigned long long)vs_words);
+    }
+    uint64_t tr0 = kern_now_ns();
     VkResult r = vkCreateGraphicsPipelines(P.device, pc, 1, &pi, NULL, &pipe);
+    if (giant) {
+        rt_log("vk_pipeline: compiled in %.1f s (%d)", (double)(kern_now_ns() - tr0) / 1e9, (int)r);
+        plat_mutex_unlock(&giant_lock);
+    }
+    pipe_trace(s, 1, kern_now_ns() - tr0);
     perf_end(PERF_PIPE, p0);   // counts on the render thread only, so background builds stay out of it
     if (r == VK_SUCCESS) cache_built(cid, pc, &fb);
     if (r != VK_SUCCESS) {

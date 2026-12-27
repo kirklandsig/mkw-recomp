@@ -367,6 +367,7 @@ static int io_lost;   // reads in flight past IO_N: no range is swapped while th
 void nvn2_write_watch_kernel(uint64_t a, uint64_t n);   // gfx/nvn/procs/nvn2.c
 void mem_io_begin(uint64_t a, uint64_t n) {
     mem_commit_range(a, n);
+    if (plat_ww_faults()) plat_ww_hold(1), plat_ww_dirty(a, n);
     nvn2_write_watch_kernel(a, n);
     plat_mutex_lock(&frz_lock);
     thaw_range_locked(a, n, 2);
@@ -379,6 +380,7 @@ void mem_io_begin(uint64_t a, uint64_t n) {
 
 // The pages are marked here, for every kernel write: file reads, socket receives, eventfd counters, random bytes.
 void mem_io_end(uint64_t a, uint64_t n) {
+    if (plat_ww_faults()) plat_ww_hold(0);
     mem_mark(a, n);
     plat_mutex_lock(&frz_lock);
     int i = 0;

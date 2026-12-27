@@ -54,7 +54,7 @@
 #include "platform/platform.h"
 #include "version.h"
 
-#define MAIN_BASE 0x7000000000ull
+#define MAIN_BASE 0x2000000000ull
 #define MAIN_SPAN 0x10000000ull
 #define MAX_NODES 512
 #define HSIZE 2048   // power of two, > 2 * watched functions
@@ -113,6 +113,13 @@ static int lookup(uint64_t fn) {
     for (uint32_t i = h(fn); haddr[i]; i = (i + 1) & (HSIZE - 1))
         if (haddr[i] == fn) return hval[i];
     return 0;
+}
+
+int seqwatch_functions(uint64_t *out, int max) {   // cpu/guest_native.h
+    int n = 0;
+    for (int i = 0; seq_on && i < HSIZE; i++)
+        if (haddr[i] && n < max) out[n++] = haddr[i];
+    return n;
 }
 
 static int node_index(const char *name) {

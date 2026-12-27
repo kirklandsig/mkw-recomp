@@ -397,13 +397,41 @@ static int ph_textures(VkExec *ex, const GfxShader *s, int st) {
                 if (tok) *f = (typeof(*f)){.tok = tok, .id = id, .gen = gen, .r = sr};
                 else f->tok = 0;
             }
-            hit |= ph_sample(&sr);
+            hit |= ph_sample(&sr, st == NVN_STAGE_VS);
         }
-    if (gfx_shader_resources(s, GFX_RES_IMG, &res)) hit |= ph_stores();
+    if (gfx_shader_resources(s, GFX_RES_IMG, &res)) hit |= ph_stores() | (st == NVN_STAGE_VS ? ph_vertex_stores() : 0);
     n = gfx_shader_resources(s, GFX_RES_SSBO, &res);
     for (int r = 0; r < n; r++)
-        if (res[r].flags & 1) hit |= ph_stores();
+        if (res[r].flags & 1) hit |= ph_stores() | (st == NVN_STAGE_VS ? ph_vertex_stores() : 0);
     return hit;
+}
+
+// MKW_BARRIER_MERGE: 1 when the draw needs the game's barrier held back inside this pass. It stores somewhere, or its vertex
+// stage samples one of the pass's targets; the fragment stage's sampling of them is feedback_prepare's.
+static int held_conflict(VkExec *ex, const GfxShader *vs, const GfxShader *fs, int mesh) {
+    if (mesh || !vs || !ph_can_hold(ex)) return 1;
+    const GfxShader *st[2] = {vs, fs};
+    const GfxShaderRes *res;
+    for (int i = 0; i < 2; i++) {
+        if (!st[i]) continue;
+        if (gfx_shader_resources(st[i], GFX_RES_IMG, &res)) return 1;
+        int n = gfx_shader_resources(st[i], GFX_RES_SSBO, &res);
+        for (int r = 0; r < n; r++)
+            if (res[r].flags & 1) return 1;
+    }
+    int n = gfx_shader_resources(vs, GFX_RES_TEX, &res);
+    for (int r = 0; r < n; r++)
+        for (int k = 0; k < (res[r].count ? res[r].count : 1); k++) {
+            int slot = res[r].slot + k;
+            uint64_t h = slot >= 0 && slot < 128 ? ex->tex[NVN_STAGE_VS][slot] : 0;
+            if (!h) continue;
+            SubRange sr = sampled_sub(h);
+            if (!sr.image) continue;
+            if (sr.image == ex->depth.image) return 1;
+            for (uint32_t i = 0; i < ex->pass_ncolor; i++)
+                if (sr.image == ex->color[i].image) return 1;
+        }
+    return 0;
 }
 
 // The draw against the open pass's missing barrier; memo: the same shaders and texture bindings as the last draw checked
@@ -417,8 +445,8 @@ static void ph_draw(VkExec *ex, const GfxShader *vs, const GfxShader *fs, const 
     for (int round = 0; round < 2; round++) {
         int hit = vs ? ph_textures(ex, vs, NVN_STAGE_VS) : 0;
         if (fs) hit |= ph_textures(ex, fs, NVN_STAGE_FS);
-        if (msh) hit |= ph_stores();   // its own stages' textures are not followed: a barrier before and after
-        if (!hit || !ph_conflict()) break;
+        if (msh) hit |= ph_stores() | ph_vertex_stores();   // its own stages' textures are not followed: a barrier before and after
+        if (!hit || !ph_conflict(hit)) break;
         vk_exec_pass_end(ex);
         vk_exec_pass_begin(ex);   // behind the barrier; the textures are noted again after it
     }
@@ -741,7 +769,16 @@ int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) 
     if (!vk_tmp_draw(ex, vs, has_fs ? fs : NULL)) return 0;   // the scene's camera and jitter; DLAA in SMAA's place
     if (SP.n && skip_listed(vs, has_fs ? fs : NULL)) return 0;
     PD_MARK(PD_SHADER);
-    if (ph_following()) ph_draw(ex, vs, has_fs ? fs : NULL, msh);
+    if (ex->owed && ex->in_pass) {
+        const int need = held_conflict(ex, mesh == 2 ? gfx_shader_mesh_cs_vs() : vs, has_fs ? fs : NULL, mesh == 1);
+        if (need) vk_exec_pass_end(ex), vk_exec_pass_begin(ex);
+        ex->owed = 0;
+        ph_held(!need);
+    }
+    if (ph_following()) {
+        if (mesh == 2) ph_draw(ex, NULL, has_fs ? fs : NULL, NULL);   // its mesh stages ran as compute, behind barriers of their own
+        else ph_draw(ex, vs, has_fs ? fs : NULL, msh);
+    }
     uint32_t fbl = feedback_prepare(ex, fs);
     if (ru_cap) ru_note_fbl(fbl);
     PD_MARK(PD_FEEDBACK);
@@ -757,6 +794,11 @@ int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) 
         s.vs = spec_pick(ex, vs, NVN_STAGE_VS), s.fs = spec_pick(ex, fs, NVN_STAGE_FS);
         spec = s.vs != vs || s.fs != fs;
     }
+    // A test with no attachment to test against passes (Vulkan, "Depth Test" and "Stencil Test"), but Mali r44p1 fails every
+    // sample of it: the last pass of the game's SMAA keeps the stencil test of the two before it and has no depth target
+    // (Mali-G615, 26/12/2026: the 3D picture black behind the HUD).
+    if (!ex->pass_depth) s.ds.dt = s.ds.dw = 0;
+    if (!ex->pass_stencil) s.ds.st = 0;
     s.feedback = (uint8_t)((fbl & 0xff ? 1 : 0) | (fbl & 0x100 ? 2 : 0));
     s.prim = (uint8_t)prim;
     s.depth_minus_w = (uint8_t)(nvn_depth_minus_w() != 0);
@@ -865,6 +907,17 @@ int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh) 
         B.st = s, B.st_valid = B.dyn_valid = 1;
     }
     record_fixed(ex);
+    static int ds_log = -1;   // MKW_DRAW_STATE=1 (diagnosis): the fixed state of each full-screen draw
+    if (ds_log < 0) ds_log = getenv("MKW_DRAW_STATE") != NULL;
+    if (ds_log && count <= 6 && ex->pass_w >= 400) {
+        const uint8_t *vk8 = gfx_shader_key(vs), *fk8 = fs ? gfx_shader_key(fs) : vk8;
+        rt_log("draw state: vs %02x%02x%02x%02x fs %02x%02x%02x%02x count %u first %u inst %u: cull %d front %d mode %d discard %d dt %d dw %d st %d "
+               "restart %d clamp %d fbl %d blend_en %#x blend %llx wmask %llx samples %d fmts %d %d/%d prim %d y_flip %d zmw %d pass %ux%u ncol %u pipe %p",
+               vk8[0], vk8[1], vk8[2], vk8[3], fk8[0], fk8[1], fk8[2], fk8[3], (unsigned)count, 0u, 0u, s.poly.cull, s.poly.front,
+               s.poly.mode, s.raster_discard, s.ds.dt, s.ds.dw, s.ds.st, s.prim_restart, s.depth_clamp, s.feedback, (unsigned)s.color.blend_en,
+               *(const unsigned long long *)&s.blend[0], *(const unsigned long long *)&s.chmask, s.samples, (int)s.color_fmt[0],
+               (int)s.depth_fmt, 0, s.prim, s.y_flip, s.depth_minus_w, ex->pass_w, ex->pass_h, ex->pass_ncolor, (void *)p);
+    }
     repeat_stats(ex, info);
     PD_MARK(PD_STATE);
     bind_resources(ex, info);

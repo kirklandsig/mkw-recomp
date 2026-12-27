@@ -31,7 +31,7 @@ static uint32_t tex_drop(VkImageType type, uint32_t w, uint32_t h, uint32_t leve
     if (limit < 0) {
         const char *e = cfg_get("MKW_TEX_MAX");
         VkCtx *c = vk_ctx();
-        limit = e && *e ? atoll(e) : c && c->props.vendorID == 0x5143 ? 1024 : 0;
+        limit = e && *e ? atoll(e) : c && (c->props.vendorID == 0x5143 || c->props.vendorID == 0x13b5) ? 1024 : 0;
         if (limit > 0) rt_log("vk: textures of 8192 texels or more cut to %lld (MKW_TEX_MAX)", (long long)limit);
     }
     uint32_t side = w > h ? w : h, drop = 0;

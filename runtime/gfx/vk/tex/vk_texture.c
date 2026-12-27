@@ -348,6 +348,9 @@ void vk_tex_timing_frame(uint64_t frame) {
     for (int i = 0; i < TT_LEADS; i++)
         ln[i] = __atomic_exchange_n(&tex_lead_n[i], 0, __ATOMIC_RELAXED),
         lb[i] = __atomic_exchange_n(&tex_lead_bytes[i], 0, __ATOMIC_RELAXED);
+    if (v[TT_HASH] > 1000000)
+        rt_log("vk: tex timing: %lld textures with written pages hashed, %.1f MiB, %.1f ms (MKW_TEX_HASH_CHANGED)", (long long)v[TT_HASH_N],
+               v[TT_HASH_B] / 1048576., v[TT_HASH] / 1e6);
     if (v[TT_CREATE] + v[TT_UPLOAD] < 5000000) return;
     rt_log("vk: tex timing frame %llu: first uploads by lead since registration: <5 ms %lld (%.1f MiB), <17 %lld (%.1f), "
            "<50 %lld (%.1f), <200 %lld (%.1f), <1000 %lld (%.1f), more %lld (%.1f)", (unsigned long long)frame,

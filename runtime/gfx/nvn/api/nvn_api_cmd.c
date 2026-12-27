@@ -433,6 +433,15 @@ static void early_op(uint32_t op, const uint8_t *a) {
     }
 }
 
+// The copy of an indirect draw's arguments at the submit is for MKW_IND_SNAP alone (vk_exec_ops.c use_snap), a measurement.
+// Not made without it: where the GPU still writes them the read waited for its submission (memory_early.c), once a
+// frame, 32 ms each with the game a frame ahead (Mali-G615, 26/12/2026), for bytes nobody looked at.
+static int ind_snap_wanted(void) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("IND_SNAP", "0") || rt_knob("IND_SNAP_COUNT", "0");
+    return on;
+}
+
 static inline int resolve_submit_op(const uint8_t *p, uint32_t op, int rc_on) {
     switch (op) {
     case OP_BIND_TEX:
@@ -460,7 +469,7 @@ static inline int resolve_submit_op(const uint8_t *p, uint32_t op, int rc_on) {
     }
     case OP_DRAW_IDX_IND: {   // the arguments, read when the console's GPU would
         p_draw_idx_ind *d = (p_draw_idx_ind *)(uintptr_t)(p + 8);
-        if (!d->count && d->ind && !(d->ind & 3) && !nvn_gpu_only(d->ind)) {
+        if (ind_snap_wanted() && !d->count && d->ind && !(d->ind & 3) && !nvn_gpu_only(d->ind)) {
             memcpy(d->snap, (const void *)(uintptr_t)d->ind, d->itype >= 0 ? 20 : 16);
             d->snapped = 1;
             return 1;

@@ -498,6 +498,8 @@ static void window_settings_live(void) {
 // ---- swapchain
 static const char *g_present_got = "";   // the MKW_VK_PRESENT value of the mode the swapchain got; "" before one
 
+static int display_time_mode(void);
+
 static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
     const char *e = cfg_value("MKW_VK_PRESENT");
     VkPresentModeKHR want = !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
@@ -509,6 +511,7 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
     if (want == VK_PRESENT_MODE_MAILBOX_KHR && vk_fg_wanted() &&
         !(cfg_get("MKW_FG_MAILBOX") && !strcmp(cfg_get("MKW_FG_MAILBOX"), "1")))
         want = VK_PRESENT_MODE_FIFO_KHR;
+    if (want == VK_PRESENT_MODE_MAILBOX_KHR && display_time_mode()) want = VK_PRESENT_MODE_FIFO_KHR;   // a frame waits for its refresh
     uint32_t n = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(pd, g_surface, &n, NULL);
     VkPresentModeKHR m[16];
@@ -537,11 +540,120 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
     return got;
 }
 
+// Whether a present's or an acquire's VK_SUBOPTIMAL_KHR asks for another swapchain. On Android every present answers it
+// while the panel is mounted upright and the picture is not turned for it (create_swapchain's preTransform): a new
+// swapchain at each frame, each with the device idle first, and the next one no better. There only a new size counts.
+static int sc_suboptimal(VkResult r) {
+    if (r != VK_SUBOPTIMAL_KHR) return 0;
+#ifdef __ANDROID__
+    static uint32_t n;
+    if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) % 30) return 0;   // the query is a call into another process
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk_ctx()->phys, g_surface, &caps) != VK_SUCCESS) return 0;
+    return caps.currentExtent.width != UINT32_MAX &&
+           (caps.currentExtent.width != g_sc_ext.width || caps.currentExtent.height != g_sc_ext.height);
+#else
+    return 1;
+#endif
+}
+
 const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_got, __ATOMIC_ACQUIRE); }
 
 // The swapchain's lock for the Reflex calls that name it (vk_reflex_frame.c): acquire and present hold it
 void gfx_swapchain_lock(void) { plat_rmutex_lock(&g_pl); }
 void gfx_swapchain_unlock(void) { plat_rmutex_unlock(&g_pl); }
+
+// MKW_DISPLAY_TIME (default 1 on Android, else 0; "ab"; needs VK_GOOGLE_display_timing): each game frame names the refresh
+// it is shown at, a whole number of refreshes after the one before, MKW_DISPLAY_HOLD ms (default two refreshes) after its slot. A
+// frame up to that much late is still shown on time; the frame is handed over when it is drawn, so with one refresh the delay
+// from the buttons to the screen is what it was, with two a refresh more. Frames shown for two refreshes: 91 % with one (4.7 %
+// for three or more), 95-96 % with two (2.9 %), Dimensity 8300, a Grand Prix at 30 fps (27/12/2026). Without it a
+// present goes at its slot, whose phase against the panel is anything, and a frame a few ms late is shown for one refresh
+// after one shown for three: Dimensity 8300, a Grand Prix at 30 fps, 7.5 % and 8.1 % of the frames, at 29.8 fps on average
+// (26/12/2026). The panel's clock comes from the display times of earlier presents, which the log line counts too.
+static int display_time_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+#ifdef __ANDROID__
+        mode = rt_knob("DISPLAY_TIME", "1");
+#else
+        mode = rt_knob("DISPLAY_TIME", "0");
+#endif
+        if (!vk_ctx() || !vk_ctx()->has_display_timing) mode = 0;
+        if (mode) rt_log("gfx: each frame names the refresh it is shown at%s (MKW_DISPLAY_TIME)", mode == 2 ? " in the B blocks" : "");
+    }
+    return mode;
+}
+
+static struct {   // g_pl held
+    VkSwapchainKHR sc;
+    PFN_vkGetPastPresentationTimingGOOGLE past;
+    uint64_t slot, last_slot, want;   // want: the last frame's refresh
+    uint64_t refresh, vblank;         // ns; vblank: one the panel really had
+    uint32_t id;
+    uint64_t shown;                   // the last display time counted, of present shown_id
+    uint32_t shown_id;
+    unsigned hist[2][5], n;           // refreshes each frame stayed (0-4+), without and with a named refresh
+} DT;
+
+int vk_present_at_refresh(void) { return RT_KNOB_ON(display_time_mode()); }
+
+void vk_present_flip_slot(uint64_t slot) { __atomic_store_n(&DT.slot, slot, __ATOMIC_RELEASE); }   // of the next flip
+
+static void display_shown(const VkPastPresentationTimingGOOGLE *t) {
+    if (!t->actualPresentTime) return;
+    if (rt_trace & RT_TRACE_PRESENT)
+        rt_log("display: shown %u desired %llu actual %llu earliest %llu margin %llu", t->presentID, (unsigned long long)t->desiredPresentTime,
+               (unsigned long long)t->actualPresentTime, (unsigned long long)t->earliestPresentTime, (unsigned long long)t->presentMargin);
+    if (DT.shown && t->presentID == DT.shown_id + 1 && t->actualPresentTime > DT.shown) {
+        unsigned k = (unsigned)((t->actualPresentTime - DT.shown + DT.refresh / 2) / DT.refresh);
+        DT.hist[t->desiredPresentTime != 0][k > 4 ? 4 : k]++, DT.n++;
+    }
+    DT.shown = t->actualPresentTime, DT.shown_id = t->presentID, DT.vblank = t->actualPresentTime;
+    if (DT.n < 450) return;
+    for (int i = 0; i < 2; i++) {
+        const unsigned *h = DT.hist[i], n = h[0] + h[1] + h[2] + h[3] + h[4];
+        if (n) rt_log("display: %s: %u frames, shown for 1 refresh %.1f %%, 2 %.1f, 3 %.1f, 4 or more %.1f, 0 %.1f (MKW_DISPLAY_TIME)",
+                      i ? "at a named refresh" : "at their slot", n, 100. * h[1] / n, 100. * h[2] / n, 100. * h[3] / n, 100. * h[4] / n, 100. * h[0] / n);
+    }
+    memset(DT.hist, 0, sizeof DT.hist), DT.n = 0;
+}
+
+// The time to ask for (ns; 0: as soon as it can) for the flip about to be queued; *id its number.
+static uint64_t display_time(uint32_t *id) {
+    const uint64_t slot = __atomic_exchange_n(&DT.slot, 0, __ATOMIC_ACQ_REL);
+    VkDevice dev = vk_ctx()->device;
+    if (DT.sc != g_sc) {
+        DT.sc = g_sc, DT.shown = DT.vblank = DT.want = 0;
+        DT.past = (PFN_vkGetPastPresentationTimingGOOGLE)vkGetDeviceProcAddr(dev, "vkGetPastPresentationTimingGOOGLE");
+        PFN_vkGetRefreshCycleDurationGOOGLE rate = (PFN_vkGetRefreshCycleDurationGOOGLE)vkGetDeviceProcAddr(dev, "vkGetRefreshCycleDurationGOOGLE");
+        VkRefreshCycleDurationGOOGLE d = {0};
+        DT.refresh = rate && rate(dev, g_sc, &d) == VK_SUCCESS ? d.refreshDuration : 0;
+        rt_log("gfx: the panel's refresh is %.3f ms", DT.refresh / 1e6);
+    }
+    *id = ++DT.id;
+    if (!DT.past || !DT.refresh) return 0;
+    VkPastPresentationTimingGOOGLE t[16];
+    uint32_t n = 16;
+    const VkResult r = DT.past(dev, g_sc, &n, t);
+    if (r == VK_SUCCESS || r == VK_INCOMPLETE)
+        for (uint32_t i = 0; i < n; i++) display_shown(&t[i]);
+    if (!slot || !DT.vblank || !RT_KNOB_ON(display_time_mode())) return DT.want = 0;
+    static double hold = -1;
+    if (hold < 0) {
+        const char *e = cfg_get("MKW_DISPLAY_HOLD");
+        hold = e && *e ? atof(e) * 1e6 : 2 * (double)DT.refresh;
+    }
+    const double p = (double)DT.refresh, goal = (double)slot + hold;
+    double at = goal;
+    if (DT.want && slot > DT.last_slot) {   // the cadence of the slots, until it is a refresh away from them
+        const double next = (double)DT.want + p * floor((double)(slot - DT.last_slot) / p + 0.5);
+        if (fabs(next - goal) < p) at = next;
+    }
+    const double v = (double)DT.vblank, on = v + p * floor((at - v) / p + 0.5);
+    DT.want = (uint64_t)on, DT.last_slot = slot;
+    return (uint64_t)(on - p * 0.5);
+}
 
 // Queues the oldest present a blit left waiting (g_pl held), with present_id as its VkPresentIdKHR (Reflex's frame id,
 // or the vblank phase's measure; 0 none). MKW_LATENCY (vk_latency.c, a diagnosis) numbers every present itself while
@@ -561,6 +673,13 @@ static uint64_t flip_one_locked_id(uint64_t present_id) {
                            .pImageIndices = &idx};
     VkPresentIdKHR pid = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &present_id};
     if (present_id && vk_ctx()->has_present_id) pi.pNext = &pid;   // Reflex (vk_reflex_frame.c), MKW_LATENCY
+    VkPresentTimeGOOGLE when = {0};
+    VkPresentTimesInfoGOOGLE times = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .pNext = pi.pNext, .swapchainCount = 1, .pTimes = &when};
+    const uint64_t slot = DT.slot;
+    if (display_time_mode()) when.desiredPresentTime = display_time(&when.presentID), pi.pNext = &times;
+    if (when.presentID && (rt_trace & RT_TRACE_PRESENT))
+        rt_log("display: queued %u slot %llu now %llu desired %llu", when.presentID, (unsigned long long)slot,
+               (unsigned long long)kern_now_ns(), (unsigned long long)when.desiredPresentTime);
     uint64_t l0 = kern_now_ns();
     vk_queue_lock();
     uint64_t begin = kern_now_ns();
@@ -587,7 +706,7 @@ static uint64_t flip_one_locked_id(uint64_t present_id) {
             lw = pr = pm = 0, n = 0;
         }
     }
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || sc_suboptimal(r)) plat_xchg32(&g_dirty, 1);
     if (!lat_id && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) pw_note(present_id, begin, g_sc);
     return present_id;
 }
@@ -641,7 +760,7 @@ static int create_swapchain(void) {
     // one image past the minimum; more for the presents that wait at once (present_spare_images)
     VkPresentModeKHR mode = pick_present_mode(c->phys);
     int held = mode == VK_PRESENT_MODE_IMMEDIATE_KHR && rt_knob("PRESENT_READY", "1");
-    uint32_t count = caps.minImageCount + present_spare_images(vk_fg_wanted() ? VK_FG_MAX : 0, held);
+    uint32_t count = caps.minImageCount + present_spare_images(vk_fg_wanted() ? VK_FG_MAX : 0, held || display_time_mode());
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
     g_ahead = count > caps.minImageCount ? (int)(count - caps.minImageCount) : 1;
@@ -661,8 +780,16 @@ static int create_swapchain(void) {
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,   // every surface supports it (the menu overlay draws into it)
-        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = mode, .clipped = VK_TRUE,
+        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, 
+#ifdef __ANDROID__   // a panel mounted upright reports ROTATE_90 to a landscape app: the system's composer turns the picture
+        .preTransform = caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                                                                                         : caps.currentTransform,
+#else
+        .preTransform = caps.currentTransform,
+#endif
+       
+        .compositeAlpha = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+                                                                                          : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, .presentMode = mode, .clipped = VK_TRUE,
         .oldSwapchain = old};
     VkSwapchainLatencyCreateInfoNV lat;
     ci.pNext = vk_rfx_swapchain_pnext(&lat, ci.pNext);   // Reflex's low-latency mode allowed (vk_reflex_frame.c)
@@ -1110,7 +1237,7 @@ static int present_image(VkImage src, int layers, VkImageLayout layout, VkFormat
     }
     if (gfx_acquire_done((int)r, a0, kern_now_ns())) plat_xchg32(&g_dirty, 1);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;   // lost, not ready: skip the frame
-    if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
+    if (sc_suboptimal(r)) plat_xchg32(&g_dirty, 1);
     vkResetFences(c->device, 1, &g_fence[slot]);
     if (g_th_pending[slot]) {   // that fence has signalled: the thumbnail its submission wrote is complete
         g_th_tag[g_th_pending[slot] % (uint64_t)g_th_n] = g_th_pending[slot];

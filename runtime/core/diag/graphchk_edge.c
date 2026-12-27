@@ -35,7 +35,7 @@
 #define DEC_GATE_HOST 0xd20   // main+0x1c7d48: ldr w9, [x1, #0x28] in the gate (x19 the graph, w8 the index)
 #define EDGE_LINES 60
 #define EDGE_SLOTS 4096    // late edges kept by successor; a race keeps a few thousand jobs at most
-#define GUEST_MAIN 0x7000000000ull
+#define GUEST_MAIN 0x2000000000ull
 #define JOB_SIZE 0x38
 #define JOB_DONE 0x40000000u
 #define JOB_RUNNING 0x3f800000u

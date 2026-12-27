@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "cpu/guest_native.h"
 #include "fs.h"
 #include "gfx.h"
 #include "hacks.h"
@@ -425,6 +426,7 @@ void rt_boot(void) {
     cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);
     plugins_game_loaded();   // their overrides by address go in before the dispatch table is built
     hostfn_seal();
+    gn_install();   // cpu/guest_native.c: the game's own code instead of the lifted C, on an AArch64 host
     plugins_started();
     uint64_t held = plat_now_ms();
     wait_prewarm(warm);

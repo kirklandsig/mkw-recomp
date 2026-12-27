@@ -681,7 +681,11 @@ static void sleep_until(uint64_t deadline) {
     static int hires = -1;
     // off by default: A/B ab2 (15/11/2026, timer_1ms 0, one Windows machine) gave p90 window max 22.3 vs 33.7 ms;
     // it changes every player's present wait, so it waits for an A/B on more machines (PR 462 review)
+#ifdef __ANDROID__   // the last 2 ms were spent in sched_yield on one of the few fast cores: 2 ms of CPU a frame (27/12/2026)
+    if (hires < 0) hires = rt_knob("ACQUIRE_HIRES", "1");
+#else
     if (hires < 0) hires = rt_knob("ACQUIRE_HIRES", "0");
+#endif
     if (RT_KNOB_ON(hires)) {
         plat_sleep_until_ns(deadline);
         return;

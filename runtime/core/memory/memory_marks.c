@@ -23,6 +23,7 @@
 
 #include "cfg.h"
 #include "cpu/cpu.h"
+#include "cpu/guest_native.h"
 #include "host.h"
 #include "platform/platform.h"
 #include "memory_int.h"
@@ -32,6 +33,7 @@
 
 static uint8_t *const marks = (uint8_t *)(uintptr_t)RT_MARKS_BASE;
 #define MODE_CHECK 4
+#define MODE_FAULTS 5   // the game's own code runs (cpu/guest_native.c) and marks nothing: the platform's faults tell
 static int mode;   // rt_knob's 0 the OS, 1 the marks, 2 ab, 3 ba; MODE_CHECK
 static uint8_t *missed_tab;   // check: a byte per page reported with no mark, until a GPU stamp or the next window
 static uint8_t *seen_tab;     // check: a byte per page reported or marked once since the game was given it
@@ -53,7 +55,7 @@ int mem_marks_init(void) {
 // Not on ARM: the mark is a plain store after the guest's, which x86 shows to other threads in that order and ARM may
 // not, so a reader could clear the mark, copy the page and miss the bytes.
 static const char *default_mode(void) {
-#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__)
+#if ((defined(__linux__) || defined(_WIN32)) && defined(__x86_64__)) || defined(__ANDROID__)
     return "1";
 #else
     return "0";
@@ -75,10 +77,11 @@ void mem_marks_config(void) {
     const char *e = cfg_get("MKW_PAGE_MARKS");
     by_default = !e || !*e;
     mode = e && !strcmp(e, "check") ? MODE_CHECK : rt_knob("PAGE_MARKS", default_mode());
+    if (gn_wanted() && plat_ww_faults()) mode = MODE_FAULTS;
     if (mode == MODE_CHECK) missed_tab = plat_mem_alloc_lazy(MARKS_SIZE), seen_tab = plat_mem_alloc_lazy(MARKS_SIZE);
     if (mode == MODE_CHECK) mark_ms = plat_mem_alloc_lazy(4 * MARKS_SIZE), os_ms = plat_mem_alloc_lazy(4 * MARKS_SIZE);
     static const char *const what[] = {"", "answer the write tracking", "answer in the B blocks", "answer in the A blocks",
-                                       "checked against the OS"};
+                                       "checked against the OS", "off: write faults answer"};
     if (mode) rt_log("mem: page marks %s (MKW_PAGE_MARKS)", what[mode]);
 }
 
@@ -102,6 +105,10 @@ static uint64_t close_missed(uint64_t addr, uint64_t n) {
 // region's peek (vk_mem_gen.c) leaves the OS's bit, so the page comes back with its mark beside it. The lifted code's
 // stores mark inline (RT_MARK) and never come here; less than a page is no long copy and closes nothing.
 void mem_mark(uint64_t addr, uint64_t n) {
+    if (mode == MODE_FAULTS) {
+        plat_ww_dirty(addr, n);
+        return;
+    }
     mark_pages(addr, n);
     uint64_t late = missed_tab && n >= PAGE ? close_missed(addr, n) : 0;
     if (!late) return;
@@ -267,7 +274,12 @@ static void check(uint64_t addr, uint64_t size, const uint64_t *os, uint64_t n_o
 }
 
 uint64_t mem_marks_written(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int reset) {
-    if (mode != MODE_CHECK && RT_KNOB_ON(mode)) return marks_written(addr, size, pages, max, reset);
+    if (mode == MODE_FAULTS) return plat_ww_written(addr, size, pages, max, reset);
+    if (mode != MODE_CHECK && RT_KNOB_ON(mode)) {
+        uint64_t got = marks_written(addr, size, pages, max, reset);
+        if (got) plat_store_fence_all();
+        return got;
+    }
     if (mode != MODE_CHECK) return plat_mem_written(addr, size, pages, max, reset);
     // The marks first, then the OS: a store the OS reports came after its last reset, so its mark came after the
     // marks were last cleared and is here or on its way. The other way round, a store between the two had its mark cleared now

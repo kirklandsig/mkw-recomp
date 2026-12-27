@@ -177,7 +177,7 @@ void tex_pf_first_use(Tex *e, uint32_t uploads_before);   // a draw's first look
 void tex_pf_init_first(Tex *e);   // under tex_lock, before anything records GPU work on a =create entry: its first barrier
 
 // MKW_TEX_TIMING=1 (diagnosis): where a frame's texture creation and upload time goes, one line per frame past 5 ms
-enum { TT_CREATE, TT_ALPHA, TT_IMAGE, TT_UPLOAD, TT_STAGE, TT_DESW, TT_ASTC, TT_FLUSH, TT_ASTC_CPU, TT_ASTC_REC, TT_ASTC_REG, TT_ASTC_CALLS, TT_AX_IN, TT_AX_DEC, TT_AX_ENC, TT_AX_IMG, TT_AX_SLICES, TT_AX_TEXELS, TT_N };
+enum { TT_HASH, TT_HASH_N, TT_HASH_B, TT_CREATE, TT_ALPHA, TT_IMAGE, TT_UPLOAD, TT_STAGE, TT_DESW, TT_ASTC, TT_FLUSH, TT_ASTC_CPU, TT_ASTC_REC, TT_ASTC_REG, TT_ASTC_CALLS, TT_AX_IN, TT_AX_DEC, TT_AX_ENC, TT_AX_IMG, TT_AX_SLICES, TT_AX_TEXELS, TT_N };
 extern int64_t tex_tt[TT_N];
 extern int tex_tt_on;
 void tex_tt_made(const Tex *e, int sparse, uint64_t ns, uint32_t w, uint32_t h, uint32_t layers, uint32_t levels);
@@ -267,3 +267,10 @@ typedef struct { VkBuffer sb; VmaAllocation sa; uint8_t *stg; size_t slice, ib; 
 int image_read_record(Tex *e, const Region *g, const NVNcopyRegion *r, TexRead *rd);   // 0: nothing to read
 void image_read_rows(const Region *g, TexRead *rd, uint8_t *mem);
 int storage_texels(const tex_t *t, const Region *g, const NVNcopyRegion *r, uint8_t *mem, int write);
+// vk_bcdec.c: w x h texels of BC blocks (f->bc, rows rb bytes apart) as tight rows of f->vk, and the bytes those take
+void vk_bc_decode(const TexVkFormat *f, const uint8_t *src, uint32_t rb, uint32_t w, uint32_t h, uint8_t *dst);
+int vk_hdr_cache_get(uint64_t key, uint8_t *dst, uint64_t size);     // BC6H encoded as ASTC HDR by an earlier run (vk_bcdec.c)
+void vk_hdr_cache_put(uint64_t key, uint8_t *data, uint64_t size);   // takes data over
+static inline size_t vk_bc_size(const TexVkFormat *f, uint32_t w, uint32_t h) {
+    return f->bc_hdr ? (size_t)((w + 3) / 4) * ((h + 3) / 4) * 16 : (size_t)w * h * f->bc_bytes;
+}

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "cpu/guest_native.h"
 #include "kernel_int.h"
 #include "platform/platform.h"
 
@@ -36,6 +37,7 @@ static int g_ap_log;              // redirects logged so far (AP_LOG_N)
 uintptr_t g_gen_lo, g_gen_hi;   // host code of the lifted modules: first and last function start
 uint64_t g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok;
 void kern_ap_stub(void);
+void kern_ap_yield(void);
 
 void ap_init(void) {
     if (g_ap >= 0) return;
@@ -54,6 +56,7 @@ void ap_init(void) {
             }
         const uintptr_t host[] = {(uintptr_t)kern_ap_stub, (uintptr_t)kern_checkpoint, (uintptr_t)rt_svc,
                                   (uintptr_t)rt_dispatch, (uintptr_t)rt_call};
+        if (gn_code_range(&lo, &hi)) plat_intr_native = kern_ap_yield;   // the game's own code: guest addresses
         int bad = !n || lo >= hi;
         for (unsigned i = 0; i < sizeof host / sizeof *host; i++) bad |= host[i] >= lo && host[i] <= hi;
         if (bad) {

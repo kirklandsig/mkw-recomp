@@ -12,6 +12,8 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "cpu/guest_native.h"
+#include "core/boot/gamelib.h"
 #include "host.h"
 #include "kernel_int.h"
 #include "memory_int.h"
@@ -129,6 +131,7 @@ void mem_early_set_done(uint64_t (*done)(void), int (*wait)(uint64_t, uint64_t),
 
 // The fault's wait, after frz_lock is released (the GPU's bytes come back under it, on the completion thread, before
 // the fence counts as done): the read is then retried and finds them, or a read trap that fills it.
+static void wait_by_pc(uint64_t pc, uint64_t ns);
 void mem_early_wait(uint64_t fence) {
     static uint8_t before[PAGE], after[PAGE];   // MKW_EARLY_READ_DRY=3: the page without and with the wait
     static PlatMutex diff_lock = PLAT_MUTEX_INIT;
@@ -158,6 +161,7 @@ void mem_early_wait(uint64_t fence) {
         plat_mutex_unlock(&diff_lock);
     }
     __atomic_add_fetch(&waits, 1, __ATOMIC_RELAXED);
+    if (rt_trace & RT_TRACE_PERF) wait_by_pc(wq.pc, ns);
     __atomic_add_fetch(&wait_ns, (int64_t)ns, __ATOMIC_RELAXED);
     __atomic_add_fetch(&ab_waits[rt_ab() != 0], 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&ab_wait_ns[rt_ab() != 0], (int64_t)ns, __ATOMIC_RELAXED);
@@ -294,6 +298,54 @@ void mem_early_watch(uint64_t a, uint64_t n, uint64_t fence, int kind) {
     plat_mutex_unlock(&frz_lock);
 }
 
+// The game's own code that reads back what the GPU wrote and takes an older frame's as well (MKW_EARLY_READ_OLD, default
+// 1; "ab"; with the game's code native, where the fault's address is the game's): no wait for the GPU, the bytes of the
+// last frame it finished. With the game a frame ahead (MKW_FENCE_AHEAD) such a wait is for the whole frame before.
+// 1.8.0 main+0x238760: the scene's light meter, a grid of 16-bit colours with a range; the block holds the number of the frame
+// that wrote it and the function tells the one of two frames before from an older one itself (+0x58e4).
+// main+0x237ea0: results for one of the last two frames, each block with its frame's number (+0x14c0), which the function
+// checks before it takes one: 342 of 345 waits changed no byte of the page (MKW_EARLY_READ_DRY=diff, 26/12/2026).
+static const struct { uint64_t lo, hi; } older_ok[] = {{0x2000238760, 0x2000238c00}, {0x2000237ea0, 0x2000238720}};
+static int reads_older(uint64_t pc) {
+    static int mode = -1;
+    if (mode < 0) mode = gn_on && rt_game()->version == 180 ? rt_knob("EARLY_READ_OLD", "1") : 0;
+    if (!mode || pc >= RT_ADDRESS_LIMIT || !RT_KNOB_ON(mode)) return 0;
+    for (size_t i = 0; i < sizeof older_ok / sizeof *older_ok; i++)
+        if (pc >= older_ok[i].lo && pc < older_ok[i].hi) return 1;
+    return 0;
+}
+
+// The game's code that waited, the longest first, since the last line (MKW_TRACE=perf).
+static struct { uint64_t pc, n, ns; } wpc[32];
+static PlatMutex wpc_lock = PLAT_MUTEX_INIT;
+static void wait_by_pc(uint64_t pc, uint64_t ns) {
+    plat_mutex_lock(&wpc_lock);
+    for (int i = 0; i < 32; i++)
+        if (!wpc[i].n || wpc[i].pc == pc) {
+            wpc[i].pc = pc, wpc[i].n++, wpc[i].ns += ns;
+            break;
+        }
+    plat_mutex_unlock(&wpc_lock);
+}
+static void wait_by_pc_log(void) {
+    char b[640];
+    int k = 0;
+    plat_mutex_lock(&wpc_lock);
+    for (int t = 0; t < 8 && k < 560; t++) {
+        int m = -1;
+        for (int i = 0; i < 32; i++)
+            if (wpc[i].n && (m < 0 || wpc[i].ns > wpc[m].ns)) m = i;
+        if (m < 0) break;
+        const uint64_t g = wpc[m].pc < RT_ADDRESS_LIMIT ? wpc[m].pc : wpc[m].pc - plat_exe_base();
+        k += snprintf(b + k, sizeof b - (size_t)k, " %s%#llx x%llu %.1f ms", wpc[m].pc < RT_ADDRESS_LIMIT ? "" : "exe+",
+                      (unsigned long long)g, (unsigned long long)wpc[m].n, wpc[m].ns / 1e6);
+        wpc[m].n = wpc[m].ns = 0;
+    }
+    memset(wpc, 0, sizeof wpc);
+    plat_mutex_unlock(&wpc_lock);
+    if (k) rt_log("mem: early reads that waited, by code, since the last line:%s", b);
+}
+
 uint64_t mem_early_release_locked(uint64_t a, int access) {
     uint64_t p = a & ~(PAGE - 1);
     uint64_t m = meta[p / PAGE], fence = m >> 8;
@@ -343,6 +395,7 @@ uint64_t mem_early_release_locked(uint64_t a, int access) {
             if (known == 2) piece_cnt[3]++;
             if (known && !hit && range_on()) return 0;
         }
+        if (w && reads_older(plat_fault_pc)) return 0;
         static int dry = -1;   // 1 skip (2 in the B blocks), 3 ("diff") wait and log what the wait changed
         if (dry < 0) {
             const char *e = cfg_get("MKW_EARLY_READ_DRY");
@@ -361,6 +414,7 @@ uint64_t mem_early_release_locked(uint64_t a, int access) {
 void mem_early_log(uint64_t frame) {   // every frame
     mem_early_frame = frame;
     mem_early_ev_log();
+    if (!(frame % 240)) wait_by_pc_log();
     if (mem_early_on() <= 0 || frame % 600) return;
     char b[1024];
     int k = 0;

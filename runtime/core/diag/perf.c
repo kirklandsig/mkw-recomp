@@ -37,7 +37,11 @@ int perf_gpu_timing(void) { return (rt_trace & RT_TRACE_PERF) || __atomic_load_n
 
 static volatile int64_t gpu_busy_total;
 
-void perf_gpu_busy(uint64_t ns) { plat_add64(&gpu_busy_total, (int64_t)ns); }
+static uint64_t gpu_row;   // GPU time since the last MKW_FRAMES row
+uint64_t perf_gpu_take(void) { return __atomic_exchange_n(&gpu_row, 0, __ATOMIC_RELAXED); }
+void perf_gpu_busy(uint64_t ns) {
+    __atomic_fetch_add(&gpu_row, ns, __ATOMIC_RELAXED);
+    plat_add64(&gpu_busy_total, (int64_t)ns); }
 
 uint64_t perf_gpu_busy_total(void) { return (uint64_t)__atomic_load_n(&gpu_busy_total, __ATOMIC_RELAXED); }
 
@@ -233,7 +237,11 @@ static void perf_gpu_line(uint64_t frame, double interval_ms, double pace_share,
 
 // MKW_AB_INVERT=1 swaps the blocks (B A A B): a race's stretches are not equally heavy (sl-ab1, 06/11/2026: texture
 // queries, which no switch changed, 8 % more in B), so a run and its inverted twin put each stretch once on each side.
+static int ab_forced = -1;
+void rt_ab_force(int b) { ab_forced = b; }   // the block of a replay's frames (cap_replay.c MKW_CAP_LOOP)
+
 int rt_ab(void) {
+    if (ab_forced >= 0) return ab_forced;
     static int64_t period = -1;   // us of the A/B clock (frame_ab_clock_us); 0: off
     static int invert;
     if (period < 0) {

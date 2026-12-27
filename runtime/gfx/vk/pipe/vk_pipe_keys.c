@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "cfg.h"
 #include "solid_spv.h"
@@ -940,10 +941,17 @@ void prebuild_start(void) {
 
 // A compute pipeline for cs in layout l, with FIRST_STORE (sm86 glsl/first_store.py) set to first when not 0;
 // VK_NULL_HANDLE on failure. No lock needed (P.cache is driver-synchronised).
-#define FIRST_STORE_ID 0x7ff0u
+#define FIRST_STORE_ID 0x7f0u   // glslang takes ids up to 0x7fe
 static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t first) {
     uint64_t words;
     const uint32_t *code = gfx_shader_spirv(cs, &words);
+    if (words > CS_MALI_WORDS && vk_ctx()->props.vendorID == 0x13b5) {
+        const uint8_t *k = gfx_shader_key(cs);
+        static int n;
+        if (n++ < 40) rt_log("vk_pipeline: compute program %02x%02x%02x%02x of %llu words is not built: too large for this driver", k[0],
+                             k[1], k[2], k[3], (unsigned long long)words);
+        return VK_NULL_HANDLE;
+    }
     VkShaderModule m = make_module(code, words);
     if (!m) return VK_NULL_HANDLE;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rqc;
@@ -966,9 +974,16 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t 
     VkPipeline pipe = VK_NULL_HANDLE;
     VkPipelineCreationFeedbackCreateInfo fci;
     VkPipelineCreationFeedback fb;
-    ci.pNext = cache_feedback(&fci, &fb, ci.pNext);
+    ci.pNext = cache_feedback(&fci, &fb, ci.pNext, 1);
     uint64_t cid = cache_id_cs(cs, first);
     VkPipelineCache pc = cache_for(cid);
+    static int trace = -1;
+    if (trace < 0) trace = cfg_get("MKW_PIPE_TRACE") != NULL;
+    if (trace) {
+        const uint8_t *k = gfx_shader_key(cs);
+        rt_log("compute build: %02x%02x%02x%02x%02x%02x%02x%02x words %llu first %u thread %d", k[0], k[1], k[2], k[3], k[4], k[5], k[6],
+               k[7], (unsigned long long)words, first, (int)gettid());
+    }
     if (vkCreateComputePipelines(P.device, pc, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     else if (cache_built(cid, pc, &fb), vk_ctx()->has_exec_stats) log_stats(pipe, &(VkPipeState){.vs = cs});
     if (pipe && vk_ctx()->set_name) {   // validation messages name the program (build/spirv/<key>.glsl)

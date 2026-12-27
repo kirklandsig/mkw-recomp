@@ -5,7 +5,7 @@
 // protection and refuses the submit when the range holds an inaccessible page ("The CS has been rejected (-1)", a
 // four-player race with MKW_SHADOW=0 on an RX 6700 XT, 21/11/2026).
 // /dev/udmabuf is open to the user at the seat since systemd 257 (udev's uaccess tag); where it is not, nothing here works
-// and the caller keeps its copies.
+// and the caller keeps its copies. Android has no udmabuf for apps: there the bytes come from the dma-buf heap itself.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -17,7 +17,11 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#ifdef __ANDROID__
+#include <linux/dma-heap.h>
+#else
 #include <linux/udmabuf.h>
+#endif
 
 #include "platform.h"
 #include "linux_int.h"
@@ -38,18 +42,40 @@ static int64_t nshared;       // pages shared now: the poke's and decommit's fas
 int plat_shared_open(uint64_t size, PlatShared *s, const char **why) {
     // Guest pages swap in one at a time: a host page larger than 4 KiB would take its neighbours along (plat_page_size)
     if (plat_page_size() != PG) return *why = "host pages are larger than 4 KiB", 0;
+#ifdef __ANDROID__   // the system's own dma-buf heap, open to apps: cached pages, mapped like a file's
+    static int dev = -2;
+    if (dev == -2) dev = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (dev < 0) {
+        *why = "/dev/dma_heap/system cannot be opened";
+        return 0;
+    }
+#else
     static int dev = -2;
     if (dev == -2) dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
     if (dev < 0) {
         *why = "/dev/udmabuf cannot be opened";
         return 0;
     }
+#endif
     if (!at) {
         void *p = plat_mem_alloc(PS_LIMIT / PG * sizeof *at);
         if (!p) return *why = "no address space for the page table", 0;
         at = p;
     }
     *s = (PlatShared){.memfd = -1, .dmabuf = -1, .size = size};
+#ifdef __ANDROID__
+    struct dma_heap_allocation_data heap = {.len = size, .fd_flags = O_RDWR | O_CLOEXEC};
+    if (ioctl(dev, DMA_HEAP_IOCTL_ALLOC, &heap)) {
+        *why = "the dma-buf heap refused the size";
+        return 0;
+    }
+    s->memfd = (int)heap.fd, s->dmabuf = fcntl(s->memfd, F_DUPFD_CLOEXEC, 0);   // the driver takes its own
+    if (s->dmabuf < 0) {
+        *why = "no file descriptor left";
+        plat_shared_close(s);
+        return 0;
+    }
+#else
     s->memfd = (int)syscall(SYS_memfd_create, "mkw guest shared", (unsigned)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
     if (s->memfd < 0 || ftruncate(s->memfd, (off_t)size) || fcntl(s->memfd, F_ADD_SEALS, F_SEAL_SHRINK)) {
         *why = "memfd refused";
@@ -63,6 +89,7 @@ int plat_shared_open(uint64_t size, PlatShared *s, const char **why) {
         plat_shared_close(s);
         return 0;
     }
+#endif
     void *m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, s->memfd, 0);
     if (m == MAP_FAILED) {
         *why = "the view could not be mapped";

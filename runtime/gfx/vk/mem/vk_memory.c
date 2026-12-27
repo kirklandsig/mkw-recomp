@@ -351,6 +351,7 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
         if (vk_guard_on() && h->pool) vk_guard_note(&((PoolRec *)h->pool)->use);
         if (shadow_live && h->pool && ((PoolRec *)h->pool)->smap && !((PoolRec *)h->pool)->stouched) shadow_touch(h->pool);
         if (race_on > 0 && h->pool && ((PoolRec *)h->pool)->smap) race_note(h->pool, addr, end);
+        if (zc_nc && h->pool && ((PoolRec *)h->pool)->zc) zc_clean(addr, end, vk_exec_recording_fence());
         if (resolve_check_on()) {
             VkMemSpan s;
             if (!resolve_locked(addr, size, &s) || memcmp(&s, out, sizeof s))
@@ -407,6 +408,7 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
         out->avail = r->import_hi - addr;
         if (r->smap && !r->stouched) shadow_touch(r);
         if (race_on > 0 && r->smap) race_note(r, addr, addr + size);
+        if (zc_nc && r->zc) zc_clean(addr, addr + size, vk_exec_recording_fence());
         if (vk_guard_on()) vk_guard_note(&r->use);
         ok = 1;
     } else if (r && r->kind == POOL_PHYS) {

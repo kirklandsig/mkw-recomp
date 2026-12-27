@@ -20,20 +20,32 @@ void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // The path is relative to this file: #embed does not search the -I directories, and "ui/fonts/..." embedded nothing
 // after the move to ui/menu/ (23c2d01): the button icons parsed an empty font and every run fell at the title.
 static const unsigned char roboto_ttf[] = {
+#ifdef __ANDROID__
+#include <embed/Roboto-Medium_ttf.inc>
+#else
 #embed "../fonts/Roboto-Medium.ttf"
+#endif
 };
 // Noto Sans Arabic Medium (SIL OFL 1.1, ui/fonts/LICENSE-NotoSansArabic.txt), cut to the joined letters the Arabic
 // catalog is written with (tools/i18n/arabic_font.py); merged into every atlas, as the language lists name Arabic in
 // its own script.
 static const unsigned char arabic_ttf[] = {
+#ifdef __ANDROID__
+#include <embed/NotoSansArabic-Medium_ttf.inc>
+#else
 #embed "../fonts/NotoSansArabic-Medium.ttf"
+#endif
 };
 // Hindi's syllables, each one glyph at a private-use code point, drawn from Noto Sans Devanagari Medium (SIL OFL 1.1,
 // ui/fonts/LICENSE-NotoSansDevanagari.txt) by tools/i18n/devanagari_font.py: ImGui cannot shape Devanagari, so the
 // Hindi catalog is written with them (tools/i18n/devanagari.py). Merged into every atlas, as the language lists name
 // Hindi in its own script.
 static const unsigned char devanagari_ttf[] = {
+#ifdef __ANDROID__
+#include <embed/NotoSansDevanagari-Syllables-Medium_ttf.inc>
+#else
 #embed "../fonts/NotoSansDevanagari-Syllables-Medium.ttf"
+#endif
 };
 #pragma clang diagnostic pop
 static_assert(sizeof roboto_ttf > 100000, "Roboto-Medium.ttf not embedded");

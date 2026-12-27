@@ -130,6 +130,7 @@ class Target:
     windres: str = ""  # Windows: compiles runtime/platform/mkw.rc (the exe's manifest)
 
 
+ANDROID = bool(os.environ.get("MKW_ANDROID"))
 LINUX = Target(
     "clang", "clang++", "llvm-ar", ROOT / "build/mkw",
     ["-D_GNU_SOURCE"],
@@ -141,6 +142,21 @@ LINUX = Target(
     ["-lvulkan", "-lSDL3", "-lopus", "-lvpx", "-lzstd", "-l:libstdc++.a", "-lm", "-lpthread", "-ldl"],
     ROOT / "scratchpad/vma",  # vk_mem_alloc.h 3.4.0 (AUR only on Arch); fetched as in tools/build/README.md
 )  # fmt: skip
+# MKW_ANDROID=<ndk>,<prefix>: the Linux target compiled for Android 13+ (arm64). The runtime becomes libmain.so, which
+# SDL's activity loads; the game code library names it as a dependency, since Android resolves a library's imports only
+# from what it depends on. prefix: SDL3, Opus, libvpx, zstd and the headers built for Android.
+if os.environ.get("MKW_ANDROID"):
+    _ndk, _prefix = os.environ["MKW_ANDROID"].split(",")
+    _bin = f"{_ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    LINUX = Target(
+        f"{_bin}/aarch64-linux-android33-clang", f"{_bin}/aarch64-linux-android33-clang++", f"{_bin}/llvm-ar",
+        ROOT / "build/libmain.so",
+        ["-D_GNU_SOURCE", "-fPIC", "-isystem", f"{_prefix}/include"],
+        ["-shared", "-fuse-ld=lld", "-Wl,-soname,libmain.so", "-Wl,-z,noexecstack", "-Wl,-z,max-page-size=16384",
+         "-Wl,-Map=$builddir/mkw.map", "-Wl,--no-undefined", "-Wl,-Bsymbolic", f"-L{_prefix}/lib"],
+        ["-lvulkan", "-lSDL3", "-lopus", "-lvpx", "-lzstd", "-static-libstdc++", "-landroid", "-llog", "-lm", "-ldl"],
+        Path(_prefix) / "include",
+    )  # fmt: skip
 WINDOWS = Target(
     str(WIN / "llvm-mingw/bin/x86_64-w64-mingw32-clang"), str(WIN / "llvm-mingw/bin/x86_64-w64-mingw32-clang++"),
     str(WIN / "llvm-mingw/bin/llvm-ar"), ROOT / "build/mkw.exe",
@@ -490,8 +506,8 @@ def ninja_file(target: Target, gen: Path | None, out: Path, rt_extra: list[str],
     lines.append(f"build {tab}: tabcc {out / 'rt/modules.c'}")
     if target is LINUX:
         lines.append(f"build {exe}: link {' '.join(rt_objs)}")
-        lines.append(f"build {dist / 'mkwgame.so'}: solink {tab} {' '.join(libs)}")
-        lines.append("  solibs = -Wl,-z,noexecstack")
+        lines.append(f"build {dist / 'mkwgame.so'}: solink {tab} {' '.join(libs)}" + (f" | {exe}" if ANDROID else ""))
+        lines.append("  solibs = -Wl,-z,noexecstack" + (f" -Wl,-z,max-page-size=16384 -Wl,-soname,mkwgame.so {exe}" if ANDROID else ""))
     else:
         lines.append(f"build {exe}: link {' '.join(rt_objs)}")
         lines.append(f"build {dist / 'mkwgame.dll'}: solink {tab} {' '.join(libs)}")
@@ -562,6 +578,8 @@ def main() -> None:
         help="runtime with frame pointers: perf call graphs (-g) of where threads block, e.g. -e cs",
     )
     ap.add_argument("--pgo", help="gen: game code instrumented for a profile; FILE.profdata: compiled with it (-O2)")
+    ap.add_argument("--rt-pgo", help="Android: gen=DIR: runtime with profile counters, written to the device's DIR at the "
+                    "frame MKW_PROFILE_AT; FILE.profdata: runtime compiled with that profile")  # fmt: skip
     ap.add_argument(
         "--werror", action="store_true",
         help="runtime warnings fail the build (the CI: #1102 found 921 on Windows that nobody had seen)",
@@ -631,10 +649,21 @@ def main() -> None:
         (dist / "mkwgame.id").write_text(game_id())
     fp = ["-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer"] if args.frame_pointers else []
     fp += ["-Werror"] if args.werror else []
+    rt_ld = []
+    if args.rt_pgo and args.rt_pgo.startswith("gen="):
+        rt_ld = [f"-fprofile-generate={args.rt_pgo[4:]}"]
+        fp += rt_ld
+    elif args.rt_pgo:
+        # a copy named after its digest: a new profile changes the flags, and Ninja rebuilds what they compile
+        prof = Path(args.rt_pgo).read_bytes()
+        used = args.out / f"rt-{hashlib.sha256(prof).hexdigest()[:12]}.profdata"
+        used.parent.mkdir(parents=True, exist_ok=True)
+        used.write_bytes(prof)
+        fp += [f"-fprofile-use={used}", "-Wno-profile-instr-unprofiled", "-Wno-profile-instr-out-of-date", "-Wno-backend-plugin"]
     ninja = (
         # the lifted code and its library take the sysroot only for another CPU: an x86-64 release's stay as they were
         ninja_file(
-            target, args.gen, args.out, fp + sys_flags, dist, args.runtime_only, sys_ld, sys_flags if cross else None,
+            target, args.gen, args.out, fp + sys_flags, dist, args.runtime_only, [*(sys_ld or []), *rt_ld], sys_flags if cross else None,
             pgo_libs,
         )  # fmt: skip
     )

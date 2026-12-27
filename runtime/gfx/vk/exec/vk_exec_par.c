@@ -53,6 +53,12 @@
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
+#ifdef __ANDROID__
+#define PAR_INPASS_DEF "0"
+#else
+#define PAR_INPASS_DEF "1"
+#endif
+
 #define MAX_CHUNKS VK_SPLIT_EXTRA
 #define MAX_THREADS 16
 #define DIMG_MAX 128
@@ -886,9 +892,9 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
                 due = (in_chunk += w->eye != 2 || vk_st_repeats(w)) >= inpass_mult * chunk_size(P.nch - 1, C);
                 if (!due) due = by_cost = cost_due();
             }
-            if (due && P.dc_img && P.inpass) P.n_dchold++;
+            if (due && P.dc_img && RT_KNOB_ON(P.inpass)) P.n_dchold++;
             if (head ? 0 : cut_op ? 0 : cut ? draws == cut
-                         : due && P.inpass && P.nch + P.qleft < MAX_CHUNKS && !P.dc_img) {
+                         : due && RT_KNOB_ON(P.inpass) && P.nch + P.qleft < MAX_CHUNKS && !P.dc_img) {
                 P.plan_ops = ops + 1, in_chunk = 0, chunk_add(&p, w), P.n_inpass += !cut;
                 P.n_costcut += (uint64_t)by_cost;
             }
@@ -1083,6 +1089,7 @@ static void chunk_record(int k, int t, int again) {
     uint64_t d0 = vk_usnap_thread_drops();
     uint64_t ops = last ? UINT64_MAX : P.ch[k + 1].op0 - c->op0;   // up to the next chunk's first op
     Pos p = c->pos;
+    vk_exec_mesh_ahead_stop(last ? NULL : P.ch[k + 1].pos.h);
     int seg = vk_exec_seg_mode(), seg_wait = 0;   // MKW_SEG: ops left of a stretch found not to be a segment
     const op_hdr *seg_next = NULL;                // MKW_SEG: where the last segment ended: the next one may begin there
     while (ops-- && vk_exec_settle(&p, P.handles, P.n)) {
@@ -1259,7 +1266,9 @@ static void setup(void) {
     // MKW_REPLAY_PAR_INPASS=0 (a measurement): no cut inside a pass, only where the target changes. Those cuts store
     // and load the pass's targets again behind a full barrier (pab3); with them the GPU went +1.6-1.9 ms a frame on the
     // 660M (cut2) and +3 on the GTX 1050 Ti (wpar1).
-    P.inpass = rt_knob("REPLAY_PAR_INPASS", "1") != 0;
+    // Off on Android: a tile-based GPU writes every attachment out and reads it back at each cut. Mali-G615, a Grand Prix
+    // at 540 lines, in-run A/B (3.6 cuts a submission): GPU -1.6 ms a frame without them, the frame -1.3 (26/12/2026).
+    P.inpass = rt_knob("REPLAY_PAR_INPASS", PAR_INPASS_DEF);
     // MKW_REPLAY_PAR_INPASS_ONE ("ab" in the B blocks): a long pass is cut once it has the chunk's draws, not twice
     // them. Why (w60b, GTX 1050 Ti, 1 player, MKW_FPS=60): the race submission's long pass made a 768-draw chunk of
     // ~9 us a draw, 6.7-7.1 ms recording against 0.2-1.9 for every other chunk, ready 9-9.4 ms after the job began
@@ -1472,7 +1481,7 @@ static int par_run(VkExec *ex, const uint64_t *handles, int n, int diag) {
     *ex = P.end;
     ex->cb = keep.cb, ex->fence = keep.fence, ex->recorded = keep.recorded;
     ex->views = keep.views, ex->nviews = keep.nviews, ex->cap_views = keep.cap_views;
-    ex->in_pass = 0, ex->rt_resolved = 0, ex->dirty = VK_EXEC_DIRTY_ALL, ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1;
+    ex->in_pass = 0, ex->rt_resolved = 0, ex->dirty = VK_EXEC_DIRTY_ALL, ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1, ex->owed = 0;
     ex->nfbl = 0, ex->fbl_mask = 0, ex->fb_dirty = 0, ex->fb_fs = NULL, ex->dopt_img = VK_NULL_HANDLE;
     vk_exec_draw_new_cb();
     P.n_par++, P.n_chunks += (uint64_t)P.nch, P.n_draws += (uint64_t)P.plan_draws, P.walk_ns += t1 - t0, P.rec_ns += t2 - t1;

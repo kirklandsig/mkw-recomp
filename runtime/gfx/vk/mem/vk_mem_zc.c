@@ -43,6 +43,57 @@ static int dead;                        // an arena could not be made: no furthe
 static int64_t live_n, live_bytes, swapped_n, reused_n, refused_n;
 static PFN_vkGetMemoryFdPropertiesKHR p_fd_props;
 
+// ---- caches: a GPU that does not see the CPU's (Mali-G615: 0.35 ms to clean 32 MiB, 162 624 of 8 M words stale without).
+// What the GPU is about to use goes out of the CPU's caches at its resolve, once a page and submission, on the recording
+// thread: the game wrote it before its submit. What the GPU wrote leaves them at the fence.
+int zc_nc;
+static uint32_t *cleaned;   // per guest page: the submission it was last cleaned for
+static uint64_t n_cleaned;
+
+#if defined(__aarch64__)
+static size_t cache_line(void) {
+    static size_t n;
+    if (!n) {
+        uint64_t ctr;
+        __asm__("mrs %0, ctr_el0" : "=r"(ctr));
+        n = 4u << (ctr >> 16 & 15);
+    }
+    return n;
+}
+void zc_clean(uint64_t lo, uint64_t hi, uint64_t fence) {
+    uint32_t *t = __atomic_load_n(&cleaned, __ATOMIC_ACQUIRE);
+    if (!t || hi > RT_ADDRESS_LIMIT) return;
+    const size_t line = cache_line();
+    const uint32_t ep = (uint32_t)fence | 1u << 31;
+    int any = 0;
+    for (uint64_t p = lo & ~(PG - 1); p < hi; p += PG) {
+        if (fence && __atomic_load_n(&t[p / PG], __ATOMIC_RELAXED) == ep) continue;   // 0: outside a recording
+        const uint64_t v = (uint64_t)(uintptr_t)plat_mem_shared_at(p);   // the arena's view: the guest page may be watched
+        if (!v) continue;
+        for (uint64_t a = v; a < v + PG; a += line) __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+        __atomic_store_n(&t[p / PG], ep, __ATOMIC_RELEASE);   // after: another thread with the page meanwhile does it too
+        any++;
+    }
+    if (any) {
+        __asm__ volatile("dsb ish" ::: "memory");
+        __atomic_fetch_add(&n_cleaned, (uint64_t)any, __ATOMIC_RELAXED);
+    }
+}
+void zc_inval(uint64_t lo, uint64_t hi) {
+    const size_t line = cache_line();
+    for (uint64_t p = lo & ~(PG - 1); p < hi; p += PG) {
+        const uint64_t v = (uint64_t)(uintptr_t)plat_mem_shared_at(p);   // by physical address: every mapping's lines go
+        if (!v) continue;
+        const uint64_t a0 = v + (lo > p ? (lo - p) & ~(uint64_t)(line - 1) : 0), a1 = v + (hi < p + PG ? hi - p : PG);
+        for (uint64_t a = a0; a < a1; a += line) __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+}
+#else
+void zc_clean(uint64_t lo, uint64_t hi, uint64_t fence) { (void)lo, (void)hi, (void)fence; }
+void zc_inval(uint64_t lo, uint64_t hi) { (void)lo, (void)hi; }
+#endif
+
 static int free_page(const Arena *a, uint32_t i) {
     if (a->refs[i]) return 0;
     return !a->guest[i] || plat_mem_shared_at(a->guest[i]) != a->s.map + i * PG;
@@ -91,6 +142,10 @@ static Arena *arena_new(VkCtx *c, uint64_t n) {
             !(f & (VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD)))
             type = (int)i;
     }
+#if defined(__aarch64__)   // cached and not coherent: zc_clean and zc_inval keep the caches, as the console's game does
+    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount && type < 0; i++)
+        if ((bits >> i & 1) && (c->mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) type = (int)i, zc_nc = 1;
+#endif
     why = "no cached coherent memory type for it";
     if (type < 0 || req.alignment > PG || req.size > size) goto fail;
     VkImportMemoryFdInfoKHR im = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
@@ -101,6 +156,7 @@ static Arena *arena_new(VkCtx *c, uint64_t n) {
     why = "the driver refused the import";
     if (vkAllocateMemory(c->device, &ai, NULL, &a->mem) != VK_SUCCESS) goto fail;
     a->s.dmabuf = -1;   // the driver's now
+    if (zc_nc && !cleaned && !(cleaned = plat_mem_alloc_lazy(RT_ADDRESS_LIMIT / PG * sizeof *cleaned))) rt_fatal("vk: no table for the shared pages");
     narenas++;
     if (narenas <= 2 || !(narenas & (narenas - 1)))
         rt_log("mem: zero-copy pools: %d arenas (newest %.0f MiB, memory type %d)", narenas, size / 1048576.0, type);
@@ -160,6 +216,9 @@ static int zc_on(const VkCtx *c) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_get("MKW_UDMABUF");
+#ifdef __ANDROID__
+        if (!e || !*e) e = "1";   // the shadow copies cost the recording ~24 ms a race frame of waits there (26/12/2026)
+#endif
         int want = e && !strcmp(e, "1");
         if (e && *e && !want && strcmp(e, "0")) rt_log("mem: MKW_UDMABUF=%s is not 0 or 1: 0", e);
         on = want && c->has_dma_buf;
@@ -170,6 +229,11 @@ static int zc_on(const VkCtx *c) {
 }
 
 int vk_mem_zero_copy(void) { return zc_on(vk_ctx()) && !__atomic_load_n(&dead, __ATOMIC_RELAXED); }
+
+void vk_mem_resolve_rest(uint64_t addr, uint64_t avail) {
+    VkMemSpan sp;
+    if (zc_nc && avail > 1) vk_mem_resolve(addr, avail < 16ull << 20 ? avail : 16ull << 20, &sp);
+}
 
 // pool_lock held exclusively (lazy_back).
 int zc_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
@@ -242,6 +306,8 @@ void zc_log(uint64_t frame) {
     rt_log("mem: zero-copy at frame %llu: %lld pools %.1f MiB in %d arenas of %.0f MiB; pools swapped in %lld, on pages of an "
            "earlier one %lld, refused %lld", (unsigned long long)frame, (long long)live_n, live_bytes / 1048576.0, narenas,
            bytes / 1048576.0, (long long)swapped_n, (long long)reused_n, (long long)refused_n);
+    if (zc_nc) rt_log("mem: zero-copy: %.1f MiB cleaned from the CPU's caches since the last line",
+                      __atomic_exchange_n(&n_cleaned, 0, __ATOMIC_RELAXED) * (double)PG / 1048576.0);
     plat_mutex_unlock(&z_lock);
 }
 

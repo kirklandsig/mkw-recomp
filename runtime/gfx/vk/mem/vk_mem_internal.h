@@ -102,6 +102,9 @@ void lazy_back(PoolRec *r);
 void destroy_rec(VkCtx *c, PoolRec *r);
 
 // vk_mem_zc.c: zero-copy pools (MKW_UDMABUF)
+extern int zc_nc;   // the GPU does not see the CPU's caches: cleaned at each use, invalidated at the fence
+void zc_clean(uint64_t lo, uint64_t hi, uint64_t fence);
+void zc_inval(uint64_t lo, uint64_t hi);
 int zc_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size);   // pool_lock exclusive; 0: not taken
 void zc_release(PoolRec *r);
 int zc_in_use(uint64_t lo, uint64_t hi);   // a pool record holds a page of [lo, hi): the GPU may be using it

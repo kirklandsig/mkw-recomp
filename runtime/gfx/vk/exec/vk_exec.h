@@ -104,6 +104,7 @@ typedef struct VkExec {
     int nviews, cap_views;
     int barrier_at;                      // recorded right after the last full barrier (-1: none yet)
     int last_dispatch;                   // recorded right after the last dispatch (MKW_DISPATCH_NOBARRIER)
+    int owed;                            // MKW_BARRIER_STAGES: a barrier of the game's not recorded yet, for the next work to
     int clear_run_at;                    // recorded right after the last image clear (vk_exec_clear.c clear_barrier)
     int nclr;                            // image clears since the last barrier, in clr
     struct { VkImage img; uint32_t level, layer0, layers; } clr[8];
@@ -135,6 +136,7 @@ void vk_exec_pass_end(VkExec *ex);
 // Full memory barrier (all commands, all memory); ends the open pass first. Copies and dispatches order themselves with
 // it. Skipped when nothing was recorded since the last one.
 void vk_exec_barrier(VkExec *ex);
+void vk_exec_barrier_cs(VkExec *ex, int from_cs);   // before a dispatch; from_cs: between two compute steps of one draw
 void wpage_note(const VkExec *ex, uint64_t addr, uint64_t size, const char *what);   // MKW_TRACE_WPAGE (vk_exec_cb.c)
 // vk_texture.c (MKW_TEX_ALIAS): commands that must run at the replay's current position. vk_exec_inline_begin returns
 // the command buffer being recorded after a full barrier (an open pass is ended; *reopen says so), or VK_NULL_HANDLE
@@ -288,6 +290,8 @@ typedef struct {
     const op_hdr *ret[VK_EXEC_CALL_DEPTH];
 } VkExecPos;
 int vk_exec_settle(VkExecPos *p, const uint64_t *handles, int n);
+void vk_exec_mesh_ahead_stop(const op_hdr *h);   // MKW_MESH_AHEAD (vk_exec_ops.c)
+void vk_exec_mesh_ahead_log(void);
 // vk_exec_bind.c: the storage buffer of stage st's binding r as the game bound it; 0 when it has none
 int vk_exec_ssbo_at(const VkExec *ex, int st, const GfxShaderRes *r, p_bind_buf *out);
 // vk_exec_par.c: called by vk_exec_record before it walks; 1 when it recorded and submitted the submission's ops as

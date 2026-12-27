@@ -291,6 +291,44 @@ static void background_end(void) {
     bg_self = 0;
 }
 
+// A floor for the clock of the processors the process's threads run on, as a share of the fastest one's work (0-1024):
+// the scheduler's utilisation clamp (sched_setattr, Linux 5.3 with CONFIG_UCLAMP_TASK; no right needed for one's own
+// threads). Every thread but the background ones; threads started later inherit their creator's. A system call filter
+// may kill the caller (Android's for apps), so a child process tries it first. 0: not available.
+struct util_attr { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t prio; uint64_t runtime, deadline, period;
+                   uint32_t util_min, util_max; };
+static int util_min_set(pid_t tid, int util) {
+    struct util_attr a = {.size = sizeof a, .flags = 0x08 | 0x10 | 0x20, .util_min = (uint32_t)util};   // KEEP_POLICY, KEEP_PARAMS, UTIL_CLAMP_MIN
+    return !syscall(SYS_sched_setattr, tid, &a, 0);
+}
+
+int plat_process_util_min(int util) {
+    static int ok = -1;
+    if (ok < 0) {
+        int st = 0;
+        const pid_t kid = fork();
+        if (!kid) _exit(util_min_set(0, util) ? 0 : 1 + (errno & 63));
+        ok = kid > 0 && waitpid(kid, &st, 0) == kid && WIFEXITED(st) && !WEXITSTATUS(st);
+        if (!ok) fprintf(stderr, "platform: no utilisation clamp (%s %d)\n", WIFSIGNALED(st) ? "signal" : "error",
+                         WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st) - 1);
+    }
+    if (!ok) return 0;
+    DIR *d = opendir("/proc/self/task");
+    if (!d) return 0;
+    int n = 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        const pid_t tid = (pid_t)atoi(e->d_name);
+        if (tid <= 0) continue;
+        int bg = 0;
+        pthread_mutex_lock(&bg_lock);
+        for (int i = 0; i < bg_n && !bg; i++) bg = bg_tid[i] == tid;
+        pthread_mutex_unlock(&bg_lock);
+        n += util_min_set(tid, bg ? 0 : util);
+    }
+    closedir(d);
+    return n;
+}
+
 // Linux has no process-wide affinity: each thread of /proc/self/task gets the mask, and threads started later inherit
 // it from the thread that starts them. Background threads (plat_thread_background) are left on bg_set.
 int plat_process_affinity(uint64_t mask) {
@@ -387,12 +425,16 @@ struct PlatIntr {
 };
 
 static __thread PlatIntr *intr_me;
+void (*plat_intr_native)(void);
 static int intr_sig;
 
 static void intr_handler(int sig, siginfo_t *si, void *uc) {
     (void)sig, (void)si;
-    PlatIntr *t = intr_me;
     ucontext_t *u = uc;
+#if defined(__aarch64__) && defined(__ANDROID__)
+    gn_signal((uint64_t)u->uc_mcontext.pc);
+#endif
+    PlatIntr *t = intr_me;
     if (!t) return;
 #if defined(__aarch64__)
     t->rip = (uint64_t)u->uc_mcontext.pc;
@@ -405,6 +447,11 @@ static void intr_handler(int sig, siginfo_t *si, void *uc) {
     if (!__atomic_compare_exchange_n(&t->state, &req, INTR_STOPPED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != INTR_GO) plat_pause();
 #if defined(__aarch64__)
+    if (t->to && plat_intr_native) {   // done here: the interrupted code may hold data in every register
+        __atomic_store_n(&t->state, INTR_IDLE, __ATOMIC_RELEASE);
+        plat_intr_native();
+        return;
+    }
     if (t->to) u->uc_mcontext.pc = t->to;
 #else
     if (t->to) u->uc_mcontext.gregs[REG_RIP] = (greg_t)t->to;
@@ -647,7 +694,18 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     clock_gettime(CLOCK_REALTIME, &at);   // pthread_timedjoin_np takes a CLOCK_REALTIME deadline
     uint64_t end = (uint64_t)at.tv_sec * 1000000000u + (uint64_t)at.tv_nsec + ns;
     at.tv_sec = (time_t)(end / 1000000000u), at.tv_nsec = (long)(end % 1000000000u);
+#ifdef __ANDROID__   // no timed join: the thread's id leaves /proc when it ends
+    int32_t tid = 0;
+    char task[48];
+    for (uint64_t stop = plat_now_ns() + ns;; usleep(2000)) {
+        if (!tid) tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE), snprintf(task, sizeof task, "/proc/self/task/%d", tid);
+        if (tid && access(task, F_OK)) break;
+        if (plat_now_ns() >= stop) return 0;
+    }
+    pthread_join(t->t, NULL);
+#else
     if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;
+#endif
     free(t);
     return 1;
 }
@@ -658,6 +716,11 @@ void plat_thread_detach(PlatThread *t) { pthread_detach(t->t); }
 uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
     pthread_t th = t ? t->t : pthread_self();
     cpu_set_t old, set;
+    #ifdef __ANDROID__
+    const pid_t tid = pthread_gettid_np(th);
+#define pthread_getaffinity_np(t, n, s) sched_getaffinity(tid, n, s)
+#define pthread_setaffinity_np(t, n, s) sched_setaffinity(tid, n, s)
+#endif
     if (pthread_getaffinity_np(th, sizeof old, &old)) return 0;
     CPU_ZERO(&set);
     for (int i = 0; i < 64; i++)
@@ -679,6 +742,13 @@ uint32_t plat_cpu_count(void) {
 // Windows' levels map to nice values: IDLE 19, LOWEST 4, BELOW_NORMAL 2, NORMAL 0, ABOVE_NORMAL -2, HIGHEST -5,
 // TIME_CRITICAL -10. Applied only when the process may lower a nice value again (platform.h says why).
 static int nice_of(int prio) {
+#ifdef __ANDROID__
+    // An app in front starts at -10 and its threads at -4 (ActivityManager), and may go down to -20: from there, as
+    // THREAD_PRIORITY_URGENT_DISPLAY (-8) and THREAD_PRIORITY_AUDIO (-16) do. With -5 for HIGHEST the replay thread was
+    // ready and without a core for a third of the time, behind the game's other threads (Dimensity 8300, 26/12/2026).
+    if (prio >= PLAT_PRIO_NORMAL)
+        return prio == PLAT_PRIO_NORMAL ? -4 : prio == PLAT_PRIO_ABOVE_NORMAL ? -9 : prio == PLAT_PRIO_HIGHEST ? -14 : -18;
+#endif
     return prio <= PLAT_PRIO_IDLE ? 19 : prio == PLAT_PRIO_LOWEST ? 4 : prio == PLAT_PRIO_BELOW_NORMAL ? 2
          : prio == PLAT_PRIO_NORMAL ? 0 : prio == PLAT_PRIO_ABOVE_NORMAL ? -2 : prio == PLAT_PRIO_HIGHEST ? -5 : -10;
 }
@@ -715,6 +785,10 @@ int plat_thread_priority_get(void) {
     errno = 0;
     int nice = getpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid));
     if (errno) return PLAT_PRIO_NORMAL;
+#ifdef __ANDROID__
+    if (nice < 0)
+        return nice >= -4 ? PLAT_PRIO_NORMAL : nice >= -10 ? PLAT_PRIO_ABOVE_NORMAL : nice >= -14 ? PLAT_PRIO_HIGHEST : PLAT_PRIO_TIME_CRITICAL;
+#endif
     return nice >= 19 ? PLAT_PRIO_IDLE : nice >= 4 ? PLAT_PRIO_LOWEST : nice >= 2 ? PLAT_PRIO_BELOW_NORMAL
          : nice >= 0 ? PLAT_PRIO_NORMAL : nice >= -2 ? PLAT_PRIO_ABOVE_NORMAL : nice >= -5 ? PLAT_PRIO_HIGHEST
          : PLAT_PRIO_TIME_CRITICAL;

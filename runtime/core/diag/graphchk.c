@@ -33,7 +33,7 @@
 #define STALL_LINES 160
 #define PRED_MAX 4
 #define RING_DROP_LINES 40
-#define GUEST_MAIN 0x7000000000ull   // main's base (recomp/layout.py)
+#define GUEST_MAIN 0x2000000000ull   // main's base (recomp/layout.py)
 #define GRAPH_CTXS 32
 #define GRAPH_RESET_LINES 40     // reset-in-flight lines at most: one hang repeats it every frame
 #define JOB_SIZE 0x38

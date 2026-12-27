@@ -254,6 +254,14 @@ static void upload(Tex *e) {
     tt_end(TT_UPLOAD, t0);
 }
 
+// The cache's key of a lightmap's staging group (vk_bcdec.c): the storage's bytes now, and the shape of what is staged.
+static uint64_t hdr_key(const Tex *e, uint32_t g0, uint64_t size) {
+    const nvn_texdesc *d = &e->t.d;
+    const uint64_t id[] = {vk_texpre_hash(e->t.mem, e->t.L.size), (uint64_t)d->width << 32 | d->height, (uint64_t)d->depth << 32 | (uint32_t)d->format,
+                           (uint64_t)e->pub.levels << 32 | e->pub.layers, (uint64_t)e->pub.drop << 32 | g0, size};
+    return vk_texpre_hash(id, sizeof id);
+}
+
 static void upload_(Tex *e) {
     static volatile int32_t n_bad, n_undecoded;
     e->texpre_ticket = 0;
@@ -294,7 +302,7 @@ static void upload_(Tex *e) {
             uint32_t w = mip(d->width, lv + drop), h = one_d ? 1 : mip(d->height, lv + drop),
                      sl = is3d ? mip(d->depth, lv + drop) : 1;
             uint64_t texels = (uint64_t)w * h * sl, raw = (uint64_t)(w + bw - 1) / bw * bpb * ((h + bh - 1) / bh) * sl;
-            uint64_t out = agpu ? raw : astc ? texels * 4 : rgb ? texels * (uint64_t)bpb / 3 * 4 : raw;
+            uint64_t out = agpu ? raw : astc ? texels * 4 : e->f.bc ? vk_bc_size(&e->f, w, h) * sl : rgb ? texels * (uint64_t)bpb / 3 * 4 : raw;
             rg[k++] = (VkBufferImageCopy){.bufferOffset = total, .imageSubresource = {e->pub.aspect, lv, ly, 1},
                                           .imageExtent = {w, h, sl}};
             total += (out + 15) & ~15ull;
@@ -331,6 +339,17 @@ static void upload_(Tex *e) {
             cb = vk_upload_begin_staging(gtotal, &sb, (void **)&stg);
         }
         tt_end(TT_STAGE, ts);
+        uint64_t hkey = 0;
+        uint8_t *hout = NULL;   // the lightmap's blocks on their way to the cache (vk_bcdec.c)
+        if (e->f.bc_hdr) {
+            hkey = hdr_key(e, g0, gtotal);
+            if (vk_hdr_cache_get(hkey, stg, gtotal)) {
+                for (k = g0; k < g1; k++)
+                    rg[k].bufferRowLength = (rg[k].imageExtent.width + 3) & ~3u, rg[k].bufferImageHeight = (rg[k].imageExtent.height + 3) & ~3u;
+                goto staged;
+            }
+            hout = calloc(1, gtotal);
+        }
         UpPart *pt = calloc(g1 - g0, sizeof *pt);
         uint32_t items = 0;
         uint64_t raw_all = 0;
@@ -341,7 +360,7 @@ static void upload_(Tex *e) {
             size_t raw = (size_t)rb * rows * sl;
             UpPart *q = &pt[k - g0];
             q->level = lv + drop, q->layer = ly, q->pitch = rb, q->first = items;
-            q->tmp = (astc && !agpu) || rgb ? malloc(raw) : NULL;
+            q->tmp = (astc && !agpu) || rgb || e->f.bc ? malloc(raw) : NULL;
             q->dst = q->tmp ? q->tmp : stg + rg[k].bufferOffset;
             if (!nvn_deswizzle_rows(d, q->level, ly, t->mem, q->dst, rb, 0, 0, &all) && all)
                 q->band = UP_BAND / rb ? UP_BAND / rb : 1;
@@ -389,6 +408,10 @@ static void upload_(Tex *e) {
                                        dst + (size_t)z * w * h * 4);
                 perf_end(PERF_ASTC, a0);
                 rg[k].bufferRowLength = w, rg[k].bufferImageHeight = h;
+            } else if (e->f.bc) {
+                for (uint32_t z = 0; z < sl; z++)
+                    vk_bc_decode(&e->f, tmp + (size_t)z * rb * rows, rb, w, h, (hout ? hout + rg[k].bufferOffset : dst) + vk_bc_size(&e->f, w, h) * z);
+                rg[k].bufferRowLength = e->f.bc_hdr ? (w + 3) & ~3u : w, rg[k].bufferImageHeight = e->f.bc_hdr ? (h + 3) & ~3u : h;
             } else if (rgb) {
                 expand_rgb(d->format, tmp, dst, (size_t)w * h * sl);
                 rg[k].bufferRowLength = w, rg[k].bufferImageHeight = h;
@@ -403,6 +426,12 @@ static void upload_(Tex *e) {
             free(tmp);
         }
         free(pt);
+        if (hout) {
+            memcpy(stg, hout, gtotal);
+            if (hdr_key(e, g0, gtotal) == hkey) vk_hdr_cache_put(hkey, hout, gtotal);
+            else free(hout);   // the game wrote it meanwhile
+        }
+    staged:
         if (tex_pf_thread) {   // its staging goes with the batch it is recorded in (the batch counts as its last user)
             vmaFlushAllocation(vk_ctx()->vma, salloc, 0, VK_WHOLE_SIZE);
             cb = vk_upload_begin();
@@ -505,9 +534,9 @@ counted:;
     uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     if (up_log > 0 && fr >= (uint64_t)up_at) {
         up_log--;
-        rt_log("vk: upload at frame %llu: %#llx %ux%ux%u fmt %#x levels %u, %.1f KiB%s, game %lld submits ahead",
+        rt_log("vk: upload at frame %llu: %#llx %ux%ux%u fmt %#x levels %u, %.1f KiB, %.3f ms%s, game %lld submits ahead",
                (unsigned long long)fr, (unsigned long long)e->pub.addr, d->width, d->height, d->depth, d->format,
-               e->pub.levels, t->L.size / 1024.0, e->uploaded ? " (again)" : "",
+               e->pub.levels, t->L.size / 1024.0, (kern_now_ns() - u0) / 1e6, e->uploaded ? " (again)" : "",
                (long long)(nvn_submit_count() - __atomic_load_n(&vk_replay_submit, __ATOMIC_RELAXED)));
     }
     e->wt_n = 0;
@@ -687,8 +716,9 @@ static int hash_untracked(void) {
 // Before a texture's first upload: its storage's hash, so the first check after it compares with what was uploaded
 // instead of with 0 (an upload more for every texture). Taken before, a write while uploading only costs one upload
 // more; taken after, it would hide that write.
+static int hash_changed(const Tex *e);
 static void note_storage(Tex *e) {
-    if (!hash_untracked() || !e->t.mem) return;
+    if ((!hash_untracked() && !hash_changed(e)) || !e->t.mem) return;
     e->shash_epoch = submit_epoch;
     e->shash = vk_texpre_hash(e->t.mem, e->t.L.size);
 }
@@ -698,6 +728,27 @@ static int same_storage(Tex *e) {
     if (e->shash_epoch == submit_epoch) return 1;   // checked (and uploaded if needed) in this submission
     e->shash_epoch = submit_epoch;
     uint64_t h = vk_texpre_hash(e->t.mem, e->t.L.size);
+    if (h == e->shash) return 1;
+    e->shash = h;
+    return 0;
+}
+
+// MKW_TEX_HASH_CHANGED (default 1): a BC texture decoded on the CPU (no textureCompressionBC) whose pages were written is
+// decoded again only when its own bytes changed. The write watch knows pages, and the game streams textures into memory
+// that shares pages with others in use: a Grand Prix on a Mali-G615 decoded the same dozen textures up to 44 frames
+// running, 38 ms a frame for five seconds; their hashes take a hundredth of that (26/12/2026).
+static int hash_changed(const Tex *e) {
+    static int on = -1;
+    if (on < 0) on = rt_knob("TEX_HASH_CHANGED", "1");
+    return e->f.bc && RT_KNOB_ON(on);
+}
+
+static int same_bytes(Tex *e) {
+    if (!hash_changed(e) || !e->t.mem) return 0;
+    const uint64_t t0 = tt_begin();
+    const uint64_t h = vk_texpre_hash(e->t.mem, e->t.L.size);
+    tt_end(TT_HASH, t0);
+    if (t0) __atomic_add_fetch(&tex_tt[TT_HASH_N], 1, __ATOMIC_RELAXED), __atomic_add_fetch(&tex_tt[TT_HASH_B], (int64_t)e->t.L.size, __ATOMIC_RELAXED);
     if (h == e->shash) return 1;
     e->shash = h;
     return 0;
@@ -718,8 +769,10 @@ void make_fresh(Tex *e) {
     int ch = vk_mem_changed(e->pub.addr, size, e->wgen, &now);
     e->wgen = now;
     e->last_ch = ch;
-    if (e->texpre_ticket && vk_texpre_failed(e->texpre_ticket)) e->texpre_ticket = 0, ch = 1;   // its cache read failed
+    const int failed = e->texpre_ticket && vk_texpre_failed(e->texpre_ticket);
+    if (failed) e->texpre_ticket = 0, ch = 1;   // its cache read failed
     if (ch < 0 && e->t.mem && same_storage(e)) return;   // not tracked: the hash decides
+    if (ch > 0 && !failed && same_bytes(e)) return;
     if (ch) upload(e);   // 1 written, -1 not tracked and rewritten: both upload again
 }
 
@@ -746,8 +799,9 @@ void make_fresh_snap(Tex *e) {
         return;
     }
     e->last_ch = ch;
-    if (e->texpre_ticket && vk_texpre_failed(e->texpre_ticket)) e->texpre_ticket = 0, ch = 1;   // its cache read failed
-    if (!(ch < 0 && e->t.mem && same_storage(e)) && ch) upload(e);   // not tracked: the hash decides
+    const int failed = e->texpre_ticket && vk_texpre_failed(e->texpre_ticket);
+    if (failed) e->texpre_ticket = 0, ch = 1;   // its cache read failed
+    if (!(ch < 0 && e->t.mem && same_storage(e)) && ch && !(ch > 0 && !failed && same_bytes(e))) upload(e);   // not tracked: the hash decides
     if (sd0) __atomic_fetch_add(&vk_exec_sd_fresh_ns, kern_now_ns() - sd0, __ATOMIC_RELAXED);
 }
 

@@ -463,8 +463,15 @@ static void window_main(void *arg) {
     if (!g_video_ok) return;
     for (;;) {
         SDL_Event e;
+#ifdef __ANDROID__
+        // SDL's Android video has no wait of its own: SDL_WaitEventTimeout went round its joystick update without a sleep,
+        // 96 % of a core in the race (RG557, 26/12/2026)
+        if (SDL_PollEvent(&e)) handle(&e);
+        else input_sdl_idle(), SDL_Delay(4);
+#else
         if (SDL_WaitEventTimeout(&e, 100)) handle(&e);
         else input_sdl_idle();   // a cursor change requested from another thread meanwhile
+#endif
         input_sdl_screen_keep();
     }
 }
@@ -529,7 +536,11 @@ static void open_window(void *arg) {
     refresh_rate_update();
     modes_update();
     if (background) rt_log("gfx: window opened in the background, not focusable (MKW_BACKGROUND_WINDOW)");
-    if (gfx_cfg_fullscreen() && !background) {
+    int full = gfx_cfg_fullscreen();
+#ifdef __ANDROID__   // the system bars away: without it the navigation bar took 57 of a landscape phone's 1080 lines
+    full = 1;
+#endif
+    if (full && !background) {
         choose_fullscreen_mode();
         SDL_SetWindowFullscreen(g_win, true);
         SDL_SyncWindow(g_win);

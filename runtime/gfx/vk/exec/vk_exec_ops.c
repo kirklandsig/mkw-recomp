@@ -19,6 +19,7 @@
 #include "vk_stereo.h"
 #include "vk_exec.h"
 #include "vk_reuse.h"
+#include "vk_passhz.h"
 #include "platform/platform.h"
 
 static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) { return prepare_draw_ex(ex, prim, count, restart, 0); }
@@ -216,6 +217,7 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
         return warn_once(W_INDIRECT, "indirect draw count at %#llx is not backed or not aligned: draws skipped", (unsigned long long)d->count);
     if (indexed && (!vk_mem_resolve(d->ibuf, 1, &ib) || ib.offset % (d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 2 : 4)))
         return warn_once(W_INDEX, "index buffer %#llx is not backed or not aligned: indirect draws skipped", (unsigned long long)d->ibuf);
+    if (indexed) vk_mem_resolve_rest(d->ibuf, ib.avail);   // its size is the GPU's to know
     if (!prepare_draw(ex, d->prim, 0x7fffffff, indexed ? restart_for(ex, d->prim, d->itype) : 0)) return;
     vk_exec_frame.draws++;
     vk_crumb_draw_ind(d->ind, d->count, max);
@@ -271,8 +273,8 @@ static void dispatch_barrier(VkExec *ex) {
                               mode == 2 ? " in the A blocks" : "");
     }
     // a clear waiting for a pass (MKW_CLEAR_LOAD_OP) has recorded nothing yet: the dispatch may read what it clears
-    if (mode && RT_KNOB_ON(mode) && !ex->in_pass && !ex->pend_clr_mask && ex->last_dispatch == ex->recorded) return;
-    vk_exec_barrier(ex);
+    if (mode && RT_KNOB_ON(mode) && !ex->in_pass && !ex->pend_clr_mask && !ex->owed && ex->last_dispatch == ex->recorded) return;
+    vk_exec_barrier_cs(ex, 0);
 }
 
 // A compute dispatch's storage-image stores land in the image only; the CPU-readable collision height map the
@@ -322,7 +324,7 @@ static void dispatch_first_store(VkExec *ex, const GfxShader *cs, const p_dispat
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, pre);
     vkCmdDispatch(ex->cb, 1, 1, 1);
     ex->recorded++;
-    vk_exec_barrier(ex);
+    vk_exec_barrier_cs(ex, 1);
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, rest);
 }
 
@@ -345,6 +347,7 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
                k[0], k[1], k[2], k[3], d->x, d->y, d->z);
     }
     dispatch_barrier(ex);   // ends the pass; earlier writes are visible to the shader
+    const int hz = ph_compute_begin(ex);
     vk_ubo_watch(ex, NVN_STAGE_CS);   // MKW_UBO_WATCH (diag/vk_ubo_watch.c)
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     recent_note(cs, NULL);
@@ -364,6 +367,7 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     if (pt) vk_pt_mark(ex->cb, 0);
     ex->recorded++;
     ex->last_dispatch = ex->recorded;
+    ph_compute_end(ex, hz);
     mark_compute_writes(ex, info);
     vk_trace_3d_writes(ex, cs, info, d);
     if (vk_dump_armed) vk_dump_dispatch(ex, cs, p, info, d);
@@ -477,79 +481,222 @@ static void mesh_dispatch(VkExec *ex, const GfxShader *cs, uint32_t x, VkBuffer 
     vk_crumb_end(ex->cb, cs ? VK_CRUMB_DISPATCH : VK_CRUMB_OP, crumb);
 }
 
-static void op_draw_mesh_cs(VkExec *ex, const p_draw_mesh *d) {
-    if (d->count <= 0) return;
+typedef struct { VkDeviceAddress trec, mvo, mto, map; uint32_t has_task, output_layout; } MeshPush;
+
+// A mesh draw as compute: its programs, scratch and draw arguments, between its compute passes and its draw.
+typedef struct {
+    const p_draw_mesh *d;
+    const GfxShader *tcs, *mcs;          // the task (NULL: none) and mesh programs' compute forms
+    const VkPipeInfo *ti, *mi;
+    VkPipeline tp, mp;
+    uint32_t groups, prims;
+    uint64_t nidx;
+    VkDeviceSize stride, size, vo, io, ao;
+    VkBuffer vb, ib, ab;
+    VkDeviceAddress aa;
+    MeshPush pc;
+} MeshCs;
+
+// Programs, pipelines and scratch for d with the state ex. 0: skipped, the reason logged.
+static int mesh_cs_prepare(VkExec *ex, const p_draw_mesh *d, MeshCs *m) {
+    if (d->count <= 0) return 0;
     int present;
     const GfxShader *msh = NULL, *first = mesh_stages(ex, &msh, &present);
-    if (!first) return;
+    if (!first) return 0;
     const GfxShader *task = msh ? first : NULL, *mesh = msh ? msh : first;
-    const GfxShader *tcs = task ? gfx_shader_cs_variant(task) : NULL, *mcs = gfx_shader_cs_variant(mesh);
-    if (!mcs || (task && !tcs)) return warn_once(W_PROGRAM, "a task/mesh draw without its compute form is skipped");
-    const VkPipeInfo *ti = NULL, *mi = NULL;
+    *m = (MeshCs){.d = d, .tcs = task ? gfx_shader_cs_variant(task) : NULL, .mcs = gfx_shader_cs_variant(mesh)};
+    if (!m->mcs || (task && !m->tcs)) return warn_once(W_PROGRAM, "a task/mesh draw without its compute form is skipped"), 0;
     VkPipelineLayout cl = VK_NULL_HANDLE;
-    VkPipeline tp = tcs ? vk_pipeline_compute(tcs, &ti) : VK_NULL_HANDLE, mp = vk_pipeline_compute(mcs, &mi);
-    VkPipeline cp = task ? vk_mesh_cs_compact_pipeline(&cl) : VK_NULL_HANDLE;
-    if (!mp || !mi || (tcs && (!tp || !ti || !cp)))
-        return warn_once(W_PIPELINE, "a task/mesh compute pipeline could not be created: those draws are skipped");
+    m->tp = m->tcs ? vk_pipeline_compute(m->tcs, &m->ti) : VK_NULL_HANDLE, m->mp = vk_pipeline_compute(m->mcs, &m->mi);
+    if (!m->mp || !m->mi || (m->tcs && (!m->tp || !m->ti || !vk_mesh_cs_compact_pipeline(&cl))))
+        return warn_once(W_PIPELINE, "a task/mesh compute pipeline could not be created: those draws are skipped"), 0;
     // room for every mesh workgroup the tasks could ask for; the compaction launches only those they did
-    uint32_t groups = task ? (uint32_t)d->count * MESH_CS_PER_TASK : (uint32_t)d->count;
+    m->groups = task ? (uint32_t)d->count * MESH_CS_PER_TASK : (uint32_t)d->count;
     GfxMeshOutput out = gfx_shader_mesh_output(mesh);
-    uint64_t nidx = (uint64_t)groups * out.primitives * 3;
-    VkDeviceSize stride = out.vertex_words * 4, size = (VkDeviceSize)groups * out.vertices * stride;
-    struct { VkDeviceAddress trec, mvo, mto, map; uint32_t has_task, output_layout; } pc = {0, 0, 0, 0, task != NULL, out.version};
-    VkBuffer tb, vb, ib, mb, ab = VK_NULL_HANDLE;
-    VkDeviceSize to, vo, io, mo, ao = 0;
-    VkDeviceAddress aa = 0;
-    if (!vk_mesh_cs_alloc(ex->fence, task ? (VkDeviceSize)d->count * MESH_CS_TASK_REC * 4 : 256, &tb, &to, &pc.trec) ||
-        !vk_mesh_cs_alloc(ex->fence, size, &vb, &vo, &pc.mvo) ||
-        !vk_mesh_cs_alloc(ex->fence, nidx * 4, &ib, &io, &pc.mto) ||
-        !vk_mesh_cs_alloc(ex->fence, (VkDeviceSize)groups * 4, &mb, &mo, &pc.map) ||
-        (task && !vk_mesh_cs_alloc(ex->fence, 32, &ab, &ao, &aa)))
-        return warn_once(W_PIPELINE, "no device memory for a task/mesh draw as compute: skipped");
+    m->prims = out.primitives, m->nidx = (uint64_t)m->groups * out.primitives * 3;
+    m->stride = out.vertex_words * 4, m->size = (VkDeviceSize)m->groups * out.vertices * m->stride;
+    m->pc.has_task = task != NULL, m->pc.output_layout = out.version;
+    VkBuffer tb, mb;
+    VkDeviceSize to, mo;
+    if (!vk_mesh_cs_alloc(ex->fence, task ? (VkDeviceSize)d->count * MESH_CS_TASK_REC * 4 : 256, &tb, &to, &m->pc.trec) ||
+        !vk_mesh_cs_alloc(ex->fence, m->size, &m->vb, &m->vo, &m->pc.mvo) ||
+        !vk_mesh_cs_alloc(ex->fence, m->nidx * 4, &m->ib, &m->io, &m->pc.mto) ||
+        !vk_mesh_cs_alloc(ex->fence, (VkDeviceSize)m->groups * 4, &mb, &mo, &m->pc.map) ||
+        (task && !vk_mesh_cs_alloc(ex->fence, 32, &m->ab, &m->ao, &m->aa)))
+        return warn_once(W_PIPELINE, "no device memory for a task/mesh draw as compute: skipped"), 0;
     if (vk_guard_on()) {
-        vk_guard_address("mesh as compute: task records", pc.trec), vk_guard_address("mesh as compute: vertices", pc.mvo);
-        vk_guard_address("mesh as compute: triangles", pc.mto), vk_guard_address("mesh as compute: map", pc.map);
-        if (task) vk_guard_address("mesh as compute: indirect arguments", aa);
+        vk_guard_address("mesh as compute: task records", m->pc.trec), vk_guard_address("mesh as compute: vertices", m->pc.mvo);
+        vk_guard_address("mesh as compute: triangles", m->pc.mto), vk_guard_address("mesh as compute: map", m->pc.map);
+        if (task) vk_guard_address("mesh as compute: indirect arguments", m->aa);
     }
+    return 1;
+}
+
+// Its compute passes, with the state ex: the task's, the compaction of what those asked for, the mesh's. A barrier goes
+// between them (vk_exec_barrier_cs).
+static void mesh_cs_task(VkExec *ex, const MeshCs *m) {
+    bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, m->tp);
+    bind_resources(ex, m->ti);
+    vkCmdPushConstants(ex->cb, m->ti->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof m->pc, &m->pc);
+    mesh_dispatch(ex, m->tcs, (uint32_t)m->d->count, VK_NULL_HANDLE, 0);
+    ex->recorded += 2;
+}
+
+static void mesh_cs_compact(VkExec *ex, const MeshCs *m) {
+    VkPipelineLayout cl;
+    VkPipeline cp = vk_mesh_cs_compact_pipeline(&cl);
+    struct { VkDeviceAddress trec, map, args; uint32_t tasks, prims; } cpc = {m->pc.trec, m->pc.map, m->aa, (uint32_t)m->d->count, m->prims};
+    bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
+    vkCmdPushConstants(ex->cb, cl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof cpc, &cpc);
+    mesh_dispatch(ex, NULL, 1, VK_NULL_HANDLE, 0);
+    ex->recorded += 2;
+}
+
+static void mesh_cs_mesh(VkExec *ex, const MeshCs *m) {
+    bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, m->mp);
+    bind_resources(ex, m->mi);
+    vkCmdPushConstants(ex->cb, m->mi->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof m->pc, &m->pc);
+    mesh_dispatch(ex, m->mcs, m->tcs ? 0 : m->groups, m->ab, m->ao);
+    ex->recorded += 2;
+}
+
+static void mesh_cs_draw(VkExec *ex, const MeshCs *m) {
+    if (m->nidx > UINT32_MAX || !prepare_draw_ex(ex, NVN_DRAW_PRIMITIVE_TRIANGLES, (int32_t)m->nidx, 0, 2)) return;
+    vk_exec_frame.draws++;
+    vkCmdBindVertexBuffers2(ex->cb, 0, 1, &m->vb, &m->vo, &m->size, vk_pipeline_vertex_input_dynamic() ? NULL : &m->stride);
+    B.vb_valid = 0;   // binding 0 is ours now: the next draw binds its streams again
+    vkCmdBindIndexBuffer(ex->cb, m->ib, m->io, VK_INDEX_TYPE_UINT32);
+    if (m->tcs) vkCmdDrawIndexedIndirect(ex->cb, m->ab, m->ao + 12, 1, 20);   // args[3..7] (mesh_compact.comp)
+    else vkCmdDrawIndexed(ex->cb, (uint32_t)m->nidx, 1, 0, 0, 0);
+    ex->recorded += 3;
+    if (vk_dump_armed) vk_dump_draw_after(ex);
+}
+
+// MKW_MESH_AHEAD (default 1 on Android, else 0; "ab"): the compute passes of the mesh draws that follow, up to the game's next
+// barrier, all at once before the first of them, with one barrier between the steps instead of up to four a draw, and
+// their draws then in one render pass. The game draws each kart's tyre marks as a mesh draw of its own, 85 in a race frame of
+// Shy Guy Bazaar, and each ended the pass: on a tile-based GPU every target written out and read back.
+// Nothing before that barrier can write what those programs read: the game itself would need one. What else could change
+// it (inline uniform updates, copies, dispatches, conditions, another queue) ends the look ahead too.
+#define MESH_AHEAD_MAX 128
+static _Thread_local struct {
+    MeshCs m[MESH_AHEAD_MAX];
+    uint8_t ok[MESH_AHEAD_MAX];
+    int n, at;               // how many, and the next one to be drawn
+    uint64_t fence;
+} MA;
+static _Thread_local const op_hdr *ma_stop;
+static int64_t ma_batches, ma_draws;
+
+void vk_exec_mesh_ahead_stop(const op_hdr *h) { ma_stop = h, MA.n = MA.at = 0; }   // a chunk begins; h: the next one's first op
+
+void vk_exec_mesh_ahead_log(void) {
+    int64_t b = __atomic_exchange_n(&ma_batches, 0, __ATOMIC_RELAXED), n = __atomic_exchange_n(&ma_draws, 0, __ATOMIC_RELAXED);
+    if (b) rt_log("vk: mesh draws computed ahead: %lld in %lld batches (MKW_MESH_AHEAD)", (long long)n, (long long)b);
+}
+
+static int mesh_ahead_on(void) {
+    static int mode = -1;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (m < 0) {
+#ifdef __ANDROID__
+        m = rt_knob("MESH_AHEAD", "1");
+#else
+        m = rt_knob("MESH_AHEAD", "0");
+#endif
+        if (m) rt_log("vk: mesh draws' compute passes together ahead of their draws%s (MKW_MESH_AHEAD)", m == 2 ? " (in the B blocks)" : "");
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+    }
+    return RT_KNOB_ON(m);
+}
+
+// The next mesh draw after *h with its state in w, or NULL.
+static const p_draw_mesh *mesh_ahead_next(VkExec *w, const op_hdr **h) {
+    for (;;) {
+        *h = nvn_op_next(*h);
+        while ((*h)->op == OP_JUMP) *h = (const op_hdr *)(uintptr_t)((const p_jump *)nvn_op_payload(*h))->target;
+        if (*h == ma_stop) return NULL;
+        const void *a = nvn_op_payload(*h);
+        switch ((*h)->op) {
+        case OP_DRAW_MESH: return a;
+        case OP_BEGIN: case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND: continue;
+        default:
+            if (vk_exec_bind_state(w, (*h)->op, a) || vk_exec_state_op(w, (*h)->op, a)) continue;
+            return NULL;
+        }
+    }
+}
+
+static void mesh_ahead_back(VkExec *ex, const VkExec *w) {   // what recording with the copy changed
+    ex->recorded = w->recorded, ex->views = w->views, ex->nviews = w->nviews, ex->cap_views = w->cap_views;
+}
+
+static void mesh_ahead(VkExec *ex, const p_draw_mesh *first) {
+    static _Thread_local VkExec *w;
+    if (!w && !(w = malloc(sizeof *w))) rt_fatal("vk: out of memory (MKW_MESH_AHEAD)");
+    const op_hdr *h0 = (const op_hdr *)first - 1;
+    int tasks = 0;
+    MA.n = MA.at = 0, MA.fence = ex->fence;
+    cb_res(ex);
+    dummies_init();
+    vk_exec_barrier(ex);   // ends the pass; earlier writes are visible to the passes
+    *w = *ex;
+    const op_hdr *h = h0;
+    for (const p_draw_mesh *d = first; d && MA.n < MESH_AHEAD_MAX; d = mesh_ahead_next(w, &h)) {
+        int k = MA.n++;
+        MA.m[k].d = d;
+        if (!(MA.ok[k] = (uint8_t)mesh_cs_prepare(w, d, &MA.m[k])) || !MA.m[k].tcs) continue;
+        mesh_cs_task(w, &MA.m[k]), tasks++;
+    }
+    mesh_ahead_back(ex, w);
+    if (tasks) {
+        vk_exec_barrier(ex);
+        for (int k = 0; k < MA.n; k++)
+            if (MA.ok[k] && MA.m[k].tcs) mesh_cs_compact(ex, &MA.m[k]);
+        vk_exec_barrier(ex);   // the maps and the indirect arguments
+    }
+    *w = *ex, h = h0;
+    const p_draw_mesh *d = first;
+    for (int k = 0; k < MA.n && d; k++, d = mesh_ahead_next(w, &h))
+        if (MA.ok[k]) mesh_cs_mesh(w, &MA.m[k]);
+    mesh_ahead_back(ex, w);
+    ex->last_dispatch = ex->recorded;
+    vk_exec_barrier(ex);   // the vertices and triangles are read as vertex and index buffers
+    __atomic_add_fetch(&ma_batches, 1, __ATOMIC_RELAXED), __atomic_add_fetch(&ma_draws, MA.n, __ATOMIC_RELAXED);
+}
+
+static void op_draw_mesh_cs(VkExec *ex, const p_draw_mesh *d) {
+    int have = MA.at < MA.n && MA.fence == ex->fence && MA.m[MA.at].d == d;
+    if (!have && mesh_ahead_on() && !ex->render_disabled && !vk_crumb_draws()) mesh_ahead(ex, d), have = 1;
+    if (have) {
+        int k = MA.at++;
+        if (MA.ok[k]) mesh_cs_draw(ex, &MA.m[k]);
+        return;
+    }
+    MeshCs m;
+    if (!mesh_cs_prepare(ex, d, &m)) return;
     cb_res(ex);
     dummies_init();
     dispatch_barrier(ex);   // ends the pass; earlier writes are visible to the passes
+    const int hz = ph_compute_begin(ex);
     // The draw's compute passes under one mark, named by the mesh program. Why: six Gen9 reports (#1278 #1193 #1002
     // #635, two in #1254) ended in a run of passes whose draws are these, and with no mark on the dispatches between
     // the passes none could say whether one of them hung.
     uint32_t crumb = vk_crumb_begin(ex->cb, VK_CRUMB_DISPATCH, (uint32_t)d->count, 1, 1, 0, NULL, 0);
-    vk_crumb_cs(crumb, gfx_shader_key(mcs));
-    if (task) {
-        bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, tp);
-        bind_resources(ex, ti);
-        vkCmdPushConstants(ex->cb, ti->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-        mesh_dispatch(ex, tcs, (uint32_t)d->count, VK_NULL_HANDLE, 0);
-        ex->recorded += 2;
-        vk_exec_barrier(ex);
-        struct { VkDeviceAddress trec, map, args; uint32_t tasks, prims; } cpc = {pc.trec, pc.map, aa, (uint32_t)d->count, out.primitives};
-        bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
-        vkCmdPushConstants(ex->cb, cl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof cpc, &cpc);
-        mesh_dispatch(ex, NULL, 1, VK_NULL_HANDLE, 0);
-        ex->recorded += 2;
-        vk_exec_barrier(ex);   // the map and the indirect arguments
+    vk_crumb_cs(crumb, gfx_shader_key(m.mcs));
+    if (m.tcs) {
+        mesh_cs_task(ex, &m);
+        vk_exec_barrier_cs(ex, 1);
+        mesh_cs_compact(ex, &m);
+        vk_exec_barrier_cs(ex, 1);   // the map and the indirect arguments
     }
-    bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, mp);
-    bind_resources(ex, mi);
-    vkCmdPushConstants(ex->cb, mi->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-    mesh_dispatch(ex, mcs, task ? 0 : groups, ab, ao);
+    mesh_cs_mesh(ex, &m);
     vk_crumb_end(ex->cb, VK_CRUMB_DISPATCH, crumb);
-    ex->recorded += 2;
     ex->last_dispatch = ex->recorded;
-    vk_exec_barrier(ex);   // the vertices and triangles are read as vertex and index buffers
-    if (nidx > UINT32_MAX || !prepare_draw_ex(ex, NVN_DRAW_PRIMITIVE_TRIANGLES, (int32_t)nidx, 0, 2)) return;
-    vk_exec_frame.draws++;
-    vkCmdBindVertexBuffers2(ex->cb, 0, 1, &vb, &vo, &size, vk_pipeline_vertex_input_dynamic() ? NULL : &stride);
-    B.vb_valid = 0;   // binding 0 is ours now: the next draw binds its streams again
-    vkCmdBindIndexBuffer(ex->cb, ib, io, VK_INDEX_TYPE_UINT32);
-    if (task) vkCmdDrawIndexedIndirect(ex->cb, ab, ao + 12, 1, 20);   // args[3..7] (mesh_compact.comp)
-    else vkCmdDrawIndexed(ex->cb, (uint32_t)nidx, 1, 0, 0, 0);
-    ex->recorded += 3;
-    if (vk_dump_armed) vk_dump_draw_after(ex);
+    ph_compute_end(ex, hz);
+    if (!hz || !ph_stages_on()) vk_exec_barrier(ex);   // the vertices and triangles are read as vertex and index buffers
+                                                       // (else the pass's own barrier does it: ph_narrow 3)
+    mesh_cs_draw(ex, &m);
 }
 
 // The bind ops' effect on the replay state alone: 1 when op is one. The light walk (vk_exec.c, MKW_REPLAY_WALK)

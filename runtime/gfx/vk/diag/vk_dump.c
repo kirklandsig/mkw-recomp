@@ -489,7 +489,9 @@ uint64_t targets_sig(const VkExec *ex) {
 // Sets pass_skip for the pass or dispatch being logged and counts it when it copies.
 static void pass_decide(int same_targets) {
     if (frame_now() != dump_frame) copied = 0;
-    pass_skip = luts_only ? "volumes only" : copied >= MAX_PASSES ? "pass cap" : same_targets ? "same targets as the previous pass" : NULL;
+    static int from = -1;   // MKW_DUMP_FROM=<seq>: the passes before it are listed, not copied (the end of a long frame)
+    if (from < 0) from = getenv("MKW_DUMP_FROM") ? atoi(getenv("MKW_DUMP_FROM")) : 0;
+    pass_skip = seq - 1 < from ? "before MKW_DUMP_FROM" : luts_only ? "volumes only" : copied >= MAX_PASSES ? "pass cap" : same_targets ? "same targets as the previous pass" : NULL;
     if (!pass_skip) copied++;
 }
 

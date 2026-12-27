@@ -1,0 +1,6 @@
+# Read at each start (runtime/platform/linux_android.c): MKW_* settings, one a line. The ones the port was measured with.
+MKW_SKIP_MOVIES=1
+MKW_OPERATION_MODE=handheld
+MKW_SHADOW_SIZE=1024
+MKW_DETAIL_DISTANCE=1
+MKW_FPS=30

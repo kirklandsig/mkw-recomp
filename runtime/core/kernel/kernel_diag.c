@@ -498,7 +498,7 @@ void kern_sched_report(uint64_t frame) {
 // a futex and nothing said where.
 void kern_dump_threads(void) {
     static const char *const wk[] = {"run", "lock", "condvar", "address", "sync"};
-    const uint64_t main_base = 0x7000000000ull, main_end = main_base + 0x10000000ull;
+    const uint64_t main_base = 0x2000000000ull, main_end = main_base + 0x10000000ull;
     for (RtThread *t = __atomic_load_n(&g_all, __ATOMIC_ACQUIRE); t; t = t->all) {
         Cpu *c = t->cur ? t->cur : t->cpu;
         char bt[256];

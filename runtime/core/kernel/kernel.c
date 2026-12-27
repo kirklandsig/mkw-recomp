@@ -466,9 +466,27 @@ static int spin_yields(void) {
     return RT_KNOB_ON(m);
 }
 
+// MKW_SLEEP_SPIN (default 1, 0 on Android; "ab"): those short sleeps spin; 0: the system's timer, tens of microseconds late.
+// With the frame's threads on a phone's 4 fast cores (Dimensity 8300) the game's job workers, which poll in 20 us
+// sleeps while they wait for one another, kept 28 % of all CPU time in this loop, and the recording waited for a core
+// as long as it ran (26/12/2026).
+static int sleep_spins(void) {
+    static int mode = -1;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (m < 0) {
+#ifdef __ANDROID__
+        m = rt_knob("SLEEP_SPIN", "0");
+#else
+        m = rt_knob("SLEEP_SPIN", "1");
+#endif
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+    }
+    return RT_KNOB_ON(m);
+}
+
 void sleep_ns(RtThread *t, int64_t ns) {
     (void)t;
-    if (ns <= SLEEP_SPIN_NS) {
+    if (ns <= SLEEP_SPIN_NS && sleep_spins()) {
         uint64_t end = kern_now_ns() + (uint64_t)ns;
         int give = spin_yields();
         while (kern_now_ns() < end) {

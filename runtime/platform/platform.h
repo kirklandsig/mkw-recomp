@@ -57,6 +57,7 @@ int plat_process_affinity(uint64_t mask);   // every thread of the process to th
 // efficiency cores keep that work while the frame's threads stay on the fast ones (vk_place.c vk_replay_place). Linux
 // only; on Windows it does nothing, and those threads stay where plat_process_affinity puts the process.
 void plat_thread_background(void);
+int plat_process_util_min(int util);   // linux.c: a clock floor (0-1024) for the process's threads but those; the threads set, 0 none
 
 // Interrupting a thread (kernel.c's asynchronous preemption). A thread makes its own handle; another thread stops it
 // wherever it runs, reads where it is, may send it elsewhere, and lets it go on. While it is stopped the caller must not
@@ -70,6 +71,7 @@ int plat_intr_stop(PlatIntr *t, uint64_t *rip, uint64_t *rsp);
 // Lets a stopped t go on: at to when to is nonzero, else where it stopped. 0 when the redirection failed (t then goes
 // on where it stopped).
 int plat_intr_resume(PlatIntr *t, uint64_t to);
+extern void (*plat_intr_native)(void);   // set (guest_native.c): called in the interrupted thread's signal handler instead of going to `to`
 // What the system has t, not stopped, doing now: running, ready with no processor, or waiting and for what. 0 when it
 // does not say (Linux). Milliseconds: every thread of the system is listed.
 int plat_intr_doing(PlatIntr *t, char *out, size_t cap);
@@ -103,7 +105,9 @@ static inline void plat_pause(void) {     // spin-wait hint
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
 #elif defined(__aarch64__)
-    __asm__ volatile("yield");
+    // YIELD is a no-op on cores without SMT: 64 of them take ~20 ns, x86's 64 PAUSE one to three microseconds, so every spin
+    // sized in pauses gave up at once and slept. ISB stalls for some tens of cycles (Rust's spin_loop takes it too).
+    __asm__ volatile("isb");
 #endif
 }
 // A cheap cycle-like counter for diagnostic timings (ratios between parts of one operation): the TSC on x86-64, the
@@ -285,6 +289,15 @@ void plat_mem_watch_hook(int (*fn)(uint64_t addr, uint64_t rip));
 int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end);
 // The pages of a watched reservation written since the last reset, up to max page addresses into pages, in address
 // order; reset: those reported start over as unwritten. UINT64_MAX when writes to the range are not tracked.
+// The write watch by faults (linux_mem.c), for a kernel without the asynchronous one and code that marks no page
+// (cpu/guest_native.c): plat_mem_written's answers, a range the host wrote or is about to have the kernel write, and
+// around such a kernel write (it would fail on a protected page: no page is protected meanwhile). 0: there is none.
+int plat_ww_faults(void);
+void plat_ww_signal(void);   // its handler, once every other one is in place
+uint64_t plat_ww_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset);
+void plat_ww_dirty(uint64_t addr, uint64_t n);
+void plat_ww_hold(int on);
+uint64_t plat_ww_nfaults(void);
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset);
 // Runs of pages in [addr, addr + n) that hold data (present or swapped out, not the shared zero page), up to max
 // {start, end} pairs into runs, in address order; no write-watch state changes. UINT64_MAX where the platform cannot
@@ -306,6 +319,9 @@ extern _Thread_local uint64_t plat_fault_ret;   // the word at the stack top: a 
 // Starts this program again with the same arguments and ends this process with the new one's exit code (Windows), or
 // replaces this process with it (Linux). Environment changes made before the call are passed on.
 _Noreturn void plat_reexec(void);
+// Every running thread of the process passes a full memory barrier before it returns (Android; nothing on x86-64,
+// whose stores show in order): memory_marks.c.
+void plat_store_fence_all(void);
 // The same, for a caller that goes on after the new process: on Windows it waits for it and returns its exit code; on
 // Linux this process becomes it, as with plat_reexec, and nothing returns.
 int plat_run_again(void);
@@ -512,7 +528,8 @@ typedef struct {
 int plat_volumes(PlatVolume *out, int cap);
 int plat_temp_dir(char *out, size_t cap);                 // the user's temporary directory, no trailing separator
 int plat_exe_path(char *out, size_t cap);                 // path of the running executable; 0 on failure
-uintptr_t plat_exe_base(void);                            // where the executable is loaded
+uintptr_t plat_exe_base(void);
+void plat_profile_write(void);   // the counts of a build with profile counters so far (Linux; else nothing)                            // where the executable is loaded
 // The module (executable or library) holding code address addr: its file name without directories into name, its load
 // address into *base. 0 when none.
 int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base);

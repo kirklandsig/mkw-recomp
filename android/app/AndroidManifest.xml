@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.mkwrecomp.app"
+    android:versionCode="1" android:versionName="0.1">
+    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="34" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <application android:label="mkw-recomp" android:icon="@mipmap/ic_launcher" android:allowBackup="false"
+        android:debuggable="true" android:extractNativeLibs="false" android:hasCode="true" android:largeHeap="true"
+        android:appCategory="game" android:isGame="true" android:memtagMode="off" android:allowNativeHeapPointerTagging="false"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+        <activity android:name=".GameActivity" android:exported="true" android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape" android:alwaysRetainTaskState="true"
+            android:configChanges="layoutDirection|locale|fontScale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:preferMinimalPostProcessing="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

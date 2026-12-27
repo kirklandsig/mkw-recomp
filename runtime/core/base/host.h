@@ -70,16 +70,17 @@ extern void (*perf_gpu_stats)(PerfGpu *out);
 // perfmon_frame; full also takes the event counts (perf_count) and the GPU timestamps as MKW_TRACE=perf does.
 void perf_set_overlay(int mode);
 int perf_gpu_timing(void);                      // GPU timestamps wanted: MKW_TRACE=perf or the full overlay
+uint64_t perf_gpu_take(void);   // GPU busy ns since the last call (frames.c)
 void perf_gpu_busy(uint64_t ns);                // GPU busy time of a timed submission part (vk_sync.c, any thread)
 uint64_t perf_gpu_busy_total(void);             // its running total (the overlay's GPU time per frame)
 #define RT_RESULT(module, desc) ((uint32_t)(module) | ((uint32_t)(desc) << 9))
 void rt_sha256(const void *p, size_t n, uint8_t out[32]);   // BCrypt; fatal if the provider fails
 
 // ---- guest address map (fixed part)
-#define RT_ADDRESS_LIMIT (1ull << 39)
-#define RT_KERNEL_BASE 0x7010000000ull
+#define RT_ADDRESS_LIMIT (1ull << 38)
+#define RT_KERNEL_BASE 0x2010000000ull
 #define RT_KERNEL_SIZE 0x10000000ull
-#define RT_HOSTFN_BASE 0x7020000000ull
+#define RT_HOSTFN_BASE 0x2020000000ull
 #define RT_HOSTFN_SIZE 0x100000ull
 
 // ---- AAPCS64 argument access for host functions (section 2.2)
@@ -141,7 +142,7 @@ uint64_t rt_call(Cpu *c, uint64_t fn, int n, ...);         // host -> guest, sec
                                                            // as uint64_t: cast every argument. Seals the dispatch
                                                            // table on first use. Sets x30 = RT_RET_HOST, restores
                                                            // x30 and pc, returns x0. Does not touch sp
-#define RT_RET_HOST 0x70200ff000ull                        // x30 sentinel inside the host-function window; a jump to
+#define RT_RET_HOST 0x20200ff000ull                        // x30 sentinel inside the host-function window; a jump to
                                                            // it is a named fatal
 
 // ---- guest memory (memory.c)
@@ -377,6 +378,7 @@ void account_uid(uint64_t out[2]);                         // the local user's n
 // ---- code patches (patches.c) and the game clock (game.c)
 void rt_patches_init(void);                                // after ldr_load: switches from the environment, the patch
                                                            // page committed; logs the sets
+int ldr_text_range(uint64_t base, uint64_t *lo, uint64_t *hi);   // loader.c, for cpu/guest_native.c
 void rt_patch_hosts(void);                                 // before the dispatch table: the host entry points the
                                                            // patch page holds (hostfn_seal)
 void rt_patch_switch(int set, int on);                     // at run time (live settings): each site takes the new code
@@ -403,6 +405,7 @@ void frame_logic_hz_reread(void);                          // probes: the next f
 // callers keep it and test it with RT_KNOB_ON. The perf line counts the B frames of its window (tools/ab_summary.py
 // compares the windows that are wholly A or wholly B).
 int rt_ab(void);
+void rt_ab_force(int b);
 void power_hold_start(void);   // power_hold.c, from rt_boot: the "performance" power profile held (MKW_POWER_PROFILE)
 int rt_knob(const char *name, const char *def);
 #define RT_KNOB_ON(mode) ((mode) == 2 ? rt_ab() : (mode) == 3 ? !rt_ab() : (mode))

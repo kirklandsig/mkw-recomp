@@ -43,8 +43,11 @@
 #include "wheel.h"
 
 uintptr_t plat_exe_base(void) {
+    static uintptr_t base;   // kept: every wait of a game thread asks (kernel_cores.c), and dladdr walks the symbol table
+    uintptr_t b = __atomic_load_n(&base, __ATOMIC_RELAXED);
     Dl_info d;
-    return dladdr((void *)plat_exe_base, &d) ? (uintptr_t)d.dli_fbase : 0;
+    if (!b && dladdr((void *)plat_exe_base, &d)) __atomic_store_n(&base, b = (uintptr_t)d.dli_fbase, __ATOMIC_RELAXED);
+    return b;
 }
 
 int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base) {
@@ -56,6 +59,10 @@ int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base) {
 }
 
 int plat_exe_path(char *out, size_t cap) {
+#ifdef __ANDROID__   // the app's folder, not app_process64's
+    int k = snprintf(out, cap, "%s/mkw", plat_android_dir());
+    return k > 0 && (size_t)k < cap;
+#endif
     ssize_t n = readlink("/proc/self/exe", out, cap - 1);
     if (n <= 0 || (size_t)n >= cap - 1) return 0;
     out[n] = 0;
@@ -183,6 +190,10 @@ int plat_stderr_path(char *out, size_t cap) {
 // A game code build with --pgo gen (tools/build/build.py) carries clang's profile runtime: its counts are written here,
 // since the process ends without the atexit handler that would write them. Absent (NULL) in every other build.
 extern int __llvm_profile_write_file(void) __attribute__((weak));
+
+void plat_profile_write(void) {
+    if (__llvm_profile_write_file) __llvm_profile_write_file();
+}
 
 void plat_exit(int code) {
     wheel_ffb_shutdown();   // a racing wheel's forces stop before _exit (no atexit runs): wheel_ffb.c
@@ -675,7 +686,12 @@ void plat_process_memory(uint64_t *resident, uint64_t *private_bytes) {
     fclose(f);
 }
 
+#ifdef __ANDROID__
+#include <malloc.h>
+void plat_heap_trim(void) { mallopt(M_PURGE, 0); }   // bionic's malloc_trim
+#else
 void plat_heap_trim(void) { malloc_trim(0); }
+#endif
 
 // glibc 2.33's mallinfo2, looked up at run time: the release builds against glibc 2.31 (tools/build/sysroot.py),
 // which has neither the function nor its struct; the layout below is glibc's. Zeros where it is missing.

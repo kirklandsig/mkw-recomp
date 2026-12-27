@@ -337,6 +337,26 @@ void vk_upload_flush_over(VkDeviceSize limit) {
     if (over) vk_upload_flush(0);
 }
 
+static void wait_seq(VkCtx *c, uint64_t seq) {   // cmd_lock held, left meanwhile
+    while (ninflight && done_seq < seq) {
+        VkFence f = inflight[0].fence;
+        fence_waiters++;
+        plat_rmutex_unlock(&cmd_lock);
+        batch_wait(c, f);
+        plat_rmutex_lock(&cmd_lock);
+        fence_waiters--;
+        retire(c, 0);
+    }
+}
+
+void vk_upload_wait(uint64_t seq) {
+    VkCtx *c = vk_ctx();
+    if (!c || vk_upload_done(seq)) return;
+    plat_rmutex_lock(&cmd_lock);
+    wait_seq(c, seq);
+    plat_rmutex_unlock(&cmd_lock);
+}
+
 uint64_t vk_upload_flush(int wait) {
     plat_once(&cmd_once, cmd_init, NULL);
     // The sparse binds still pending first, as a frame part does (vk_sync.c): a copy in this batch into a tile mapped
@@ -378,17 +398,7 @@ uint64_t vk_upload_flush(int wait) {
     // under it (vk_sync.c), and the game's thread waiting here for a texture write-back's copies held it through the
     // GPU's time (sim2-lock-ahead: 18 ms a second of holds a thread slept on). The fence waited for is not reused
     // meanwhile (fence_waiters: vk_upload_begin makes a new one instead of resetting a spare's).
-    if (c && wait) {
-        while (ninflight && done_seq < seq) {
-            VkFence f = inflight[0].fence;
-            fence_waiters++;
-            plat_rmutex_unlock(&cmd_lock);
-            batch_wait(c, f);
-            plat_rmutex_lock(&cmd_lock);
-            fence_waiters--;
-            retire(c, 0);
-        }
-    }
+    if (c && wait) wait_seq(c, seq);
     if (c) collect_locked(c);
     plat_rmutex_unlock(&cmd_lock);
     return seq;

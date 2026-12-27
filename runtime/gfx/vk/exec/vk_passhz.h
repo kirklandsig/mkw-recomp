@@ -14,9 +14,18 @@ void ph_barrier(const VkExec *ex);
 int ph_pass_begin(VkExec *ex, int fresh);
 void ph_pass_end(VkExec *ex);
 int ph_following(void);
-int ph_sample(const PhRange *s);
+int ph_sample(const PhRange *s, int vertex);
+int ph_vertex_stores(void);
 int ph_stores(void);
-int ph_conflict(void);
+int ph_conflict(int hit);
 void ph_drew(void);
+int ph_stages_on(void);   // MKW_BARRIER_STAGES
+int ph_owed(const VkExec *ex);
+int ph_can_hold(const VkExec *ex);   // MKW_BARRIER_MERGE
+void ph_held(int merged);
+void ph_owe(void);
+int ph_compute_begin(const VkExec *ex);
+void ph_compute_end(const VkExec *ex, int was);
+int ph_narrow(void);      // what the barrier of the pass ph_pass_begin was asked about holds: 0 all, 1 fragments, 3 with compute's own first
 int ph_clear(VkExec *ex, VkImage img, uint32_t level, uint32_t layer0, uint32_t layers, int bound);
 void ph_cleared(VkExec *ex, VkImage img, uint32_t level, uint32_t layer0, uint32_t layers, int bound);

@@ -21,10 +21,18 @@ extern "C" {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions" // #embed in C++
 static const unsigned char kArabicTtf[] = {
+#ifdef __ANDROID__
+#include <embed/NotoSansArabic-Medium_ttf.inc>
+#else
 #embed "../../fonts/NotoSansArabic-Medium.ttf"
+#endif
 };
 static const unsigned char kDevanagariTtf[] = {
+#ifdef __ANDROID__
+#include <embed/NotoSansDevanagari-Syllables-Medium_ttf.inc>
+#else
 #embed "../../fonts/NotoSansDevanagari-Syllables-Medium.ttf"
+#endif
 };
 #pragma clang diagnostic pop
 static_assert(sizeof kArabicTtf > 10000, "NotoSansArabic-Medium.ttf not embedded");

@@ -8,16 +8,32 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wc23-extensions" // #embed in C++
 static const unsigned char nunito_regular[] = {
+#ifdef __ANDROID__
+#include <embed/Nunito-Regular_ttf.inc>
+#else
 #embed "../../fonts/Nunito-Regular.ttf"
+#endif
 };
 static const unsigned char nunito_semibold[] = {
+#ifdef __ANDROID__
+#include <embed/Nunito-SemiBold_ttf.inc>
+#else
 #embed "../../fonts/Nunito-SemiBold.ttf"
+#endif
 };
 static const unsigned char nunito_bold[] = {
+#ifdef __ANDROID__
+#include <embed/Nunito-Bold_ttf.inc>
+#else
 #embed "../../fonts/Nunito-Bold.ttf"
+#endif
 };
 static const unsigned char nunito_extrabold[] = {
+#ifdef __ANDROID__
+#include <embed/Nunito-ExtraBold_ttf.inc>
+#else
 #embed "../../fonts/Nunito-ExtraBold.ttf"
+#endif
 };
 #pragma clang diagnostic pop
 static_assert(sizeof nunito_regular > 100000, "Nunito-Regular.ttf not embedded");

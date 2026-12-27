@@ -470,6 +470,13 @@ static void verify_identity(void) {
     if (!identity_refs) rt_fatal("loader: no reference to nnMain to check");
 }
 
+// The .text of the module at base, whole pages excepted (cpu/guest_native.c).
+int ldr_text_range(uint64_t base, uint64_t *lo, uint64_t *hi) {
+    for (int i = 0; i < nmods; i++)
+        if (mods[i].pub.base == base) return *lo = base + mods[i].seg_off[0], *hi = *lo + mods[i].seg_size[0], 1;
+    return 0;
+}
+
 // .text and .rodata read-only: guest code never executes from guest memory, and nothing may write them.
 static void seal(Mod *m) {
     if (!plat_mem_protect(m->pub.base, m->pub.data_off, PLAT_PROT_READ))

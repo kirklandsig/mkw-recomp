@@ -7,6 +7,7 @@
 // host_ms: CLOCK_MONOTONIC at the row (plat_now_ns), the clock tools/runner records perf with (-k CLOCK_MONOTONIC), so
 // a run's profile splits by A/B block (tools/run/perf_ab.py).
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "cfg.h"
 #include "host.h"
@@ -29,7 +30,7 @@ static int frames_open(void) {
         return -1;
     }
     setvbuf(out, NULL, _IOFBF, 1 << 16);
-    fputs("frame\tworld_ms\thost_ms\tab\tinterval_us\treplay_us\tpipe_us\ttex_us\tfence_us\tpace_us", out);
+    fputs("frame\tworld_ms\thost_ms\tab\tinterval_us\treplay_us\tpipe_us\ttex_us\tfence_us\tpace_us\tgpu_us", out);
     // MKW_CPU_COUNTERS: per class of thread, CPU µs, thousands of cycles and of instructions, cache misses, run queue
     // µs, the spans measured (wall µs, waits µs)
     if (cpuctr_on())
@@ -50,6 +51,7 @@ void frames_row(uint64_t frame, uint64_t interval_ns, const uint64_t wait_ns[], 
             (unsigned long long)((wait_ns[PERF_TEX] + wait_ns[PERF_ASTC]) / 1000),
             (unsigned long long)((wait_ns[PERF_FENCE] + wait_ns[PERF_DRAIN]) / 1000),
             (unsigned long long)(wait_ns[PERF_PACE] / 1000));
+    fprintf(out, "\t%llu", (unsigned long long)(perf_gpu_take() / 1000));   // of the submissions done since the last row
     if (cpuctr_on()) {
         uint64_t v[CPUCTR_N][CPUCTR_V];
         cpuctr_take(v);
@@ -58,6 +60,14 @@ void frames_row(uint64_t frame, uint64_t interval_ns, const uint64_t wait_ns[], 
     }
     fputc('\n', out);
     if (frame % 60 == 0) fflush(out);
+#ifdef __ANDROID__   // build.py --rt-pgo gen: an app has no exit of its own to write its counts at
+    static int64_t profile_at = -1;
+    if (profile_at < 0) profile_at = cfg_get("MKW_PROFILE_AT") ? atoll(cfg_get("MKW_PROFILE_AT")) : 0;
+    if (profile_at && frame == (uint64_t)profile_at) {
+        plat_profile_write();
+        rt_log("frames: the profile counters are written (MKW_PROFILE_AT)");
+    }
+#endif
 }
 
 void frames_flush(void) {
