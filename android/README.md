@@ -11,9 +11,9 @@ a Grand Prix with 24 karts at 540 lines, handheld mode, capped at 30 fps:
 
 | | |
 |---|---|
-| Average | Shy Guy Bazaar: 30.0 fps for the first 30 seconds, 28.6-29.5 in its busiest minute. Boo Cinema: 29.5 fps |
+| Average | Shy Guy Bazaar: 30 fps for the first 30 seconds, 27.5-29.9 in its busiest minute. Boo Cinema: 29.5 fps |
 | Render resolution | 960x540, held (see below) |
-| Broken frames | 2 of 2,545, on those two courses |
+| Broken frames | 2 of 3,867, on those two courses |
 | Memory | ~12 GB with the swapped part, nearly all the device has |
 
 No other device was tried. The driver must be Vulkan 1.3; no mesh shaders, BC textures or sparse images are needed.

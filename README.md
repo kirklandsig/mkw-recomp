@@ -4,7 +4,7 @@
 chip and Mali graphics. It is a fork of [mkw-recomp](https://github.com/adriadam10/mkw-recomp), tuned for the **Anbernic RG557
 (Dimensity 8300, Mali-G615)**.
 
-> **Work in progress.** Races run at 29-30 fps on the RG557 at 960x540, but characters look too dark in the shade, long sessions can
+> **Work in progress.** Races run close to 30 fps on the RG557 at 960x540 (down to 27-28 in busy stretches), but characters look too dark in the shade, long sessions can
 > run out of memory, and controls, sound and saving are barely tested. Read the [known problems](android/README.md#known-problems) first.
 > There is no APK to download: it would contain the game. You build it from your own dump.
 
@@ -17,7 +17,7 @@ Only the RG557 has been tested. The rest of this table is what the chips' specif
 
 | Chip | Cores | Graphics | State |
 |---|---|---|---|
-| **Dimensity 8300** (Anbernic RG557) | Cortex-A715 + A510 | Mali-G615 MC6 | **Tested**: about 30 fps at 540p, 24 karts |
+| **Dimensity 8300** (Anbernic RG557) | Cortex-A715 + A510 | Mali-G615 MC6 | **Tested**: 27-30 fps at 540p, 24 karts |
 | Dimensity 8350 | Cortex-A715 + A510 | Mali-G615 MC6 | Not tested; nearly the same chip |
 | Dimensity 8400 | Cortex-A725 | Mali-G720 MC7 | Not tested; newer graphics |
 | Dimensity 8000, 8100, 8200 | Cortex-A78 + A55 | Mali-G610 MC6 | Not tested; slower, older graphics |
