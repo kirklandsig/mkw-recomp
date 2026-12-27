@@ -11,9 +11,9 @@ a Grand Prix with 24 karts at 540 lines, handheld mode, capped at 30 fps:
 
 | | |
 |---|---|
-| Average | Shy Guy Bazaar: 30 fps for the first 30 seconds, 27.5-29.9 in its busiest minute. Boo Cinema: 29.5 fps |
+| Average | Shy Guy Bazaar: 29.7-30.0 fps in the last run, dips to 27.5 in others. Boo Cinema: 29.5 fps |
 | Render resolution | 960x540, held (see below) |
-| Broken frames | 2 of 3,867, on those two courses |
+| Broken frames | 2 of 5,063, on those two courses |
 | Memory | ~12 GB with the swapped part, nearly all the device has |
 
 No other device was tried. The driver must be Vulkan 1.3; no mesh shaders, BC textures or sparse images are needed.
@@ -23,9 +23,10 @@ No other device was tried. The driver must be Vulkan 1.3; no mesh shaders, BC te
 - **Broken frames when the resolution moves**: the game lowers and raises its render resolution by the GPU time it is told, and
   on this GPU each new size could bring frames that are white, black or in blocks (2-15 %). It is therefore held at one size
   (`MKW_REPORT_GPU_END=0`); why the new sizes break is not known yet.
-- **Dark characters**: too dark in the shade, now and then with a dark square on them.
 - **Memory**: a race left running for 19 minutes was ended by Android for lack of it.
 - Little free memory: a device with 8 GB will most likely not get through a race's load.
+- 30 very large compute programs are not built for this GPU (`MKW_GIANT_CS`); no race so far asked for one, and what they
+  draw or compute would be missing.
 - The first race on a course stutters while its lightmaps are converted (kept afterwards, up to 4 GB).
 - Things appear at half the console's distance with the settings here (`MKW_DETAIL_DISTANCE=1`; the console's is 2).
 - Hardly tested or not at all: the built-in controls, sound, saving, pausing and leaving the app, menus, other courses.
@@ -65,7 +66,8 @@ All of it lands in `build/android` (`MKW_WORK` for another place), which git ign
   cycles of the C.
 - Game memory is dma-buf memory the driver imports, so the GPU reads it without copies (`runtime/gfx/vk/mem/vk_mem_zc.c`).
 - Mali's shader compiler needs up to 3 GB for some programs: its own memory pool, one of them at a time
-  (`runtime/gfx/vk/device/mali_arena.c`).
+  (`runtime/gfx/vk/device/mali_arena.c`). The largest one a race needs, the ambient light of characters and items, took 7 GB for
+  8 seconds at the first start; it is kept afterwards.
 - BC textures are decoded on the CPU, BC6H encoded again as ASTC HDR and kept (`vk_bcdec.c`, `vk_astc_hdr.c`).
 - Mesh draws run as compute, together ahead of their pass (`MKW_MESH_AHEAD`), so a tile-based GPU does not store and load its
   targets for each.

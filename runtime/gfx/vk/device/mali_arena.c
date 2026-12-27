@@ -4,7 +4,7 @@
 // mappings (vm.max_map_count) the process is aborted ("Scudo ERROR: internal map failure"). Here the driver library's
 // own calls of malloc, free, calloc and realloc come through the four functions below, which take blocks of that size
 // from one reservation and hand everything else to bionic. A block of ours is known by its address. The pages go back
-// to the system whenever no block is in use.
+// to the system after each program of that size (mali_arena_trim).
 #ifdef __ANDROID__
 #include <link.h>
 #include <malloc.h>
@@ -21,10 +21,10 @@
 #define SLOT 5120u
 #define MIN_REQ 4000u
 #define ARENA_SIZE (12ull << 30)
-typedef struct Slot { struct Slot *next; } Slot;
+#define NSLOT (ARENA_SIZE / SLOT)
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *base, *cur, *end;
-static Slot *slots;
+static uint32_t *spare, nspare;   // the free blocks' numbers, kept outside them: a free block's pages can go back
 static uint64_t live, peak;
 
 static int ours(const void *p) { return (const uint8_t *)p >= base && (const uint8_t *)p < end; }
@@ -33,7 +33,7 @@ static void *arena_malloc(size_t n) {
     if (n < MIN_REQ || n > SLOT) return malloc(n);
     pthread_mutex_lock(&lock);
     void *p = NULL;
-    if (slots) p = slots, slots = slots->next;
+    if (nspare) p = base + (uint64_t)spare[--nspare] * SLOT;
     else if (cur + SLOT <= end) p = cur, cur += SLOT;
     if (p && ++live > peak) peak = live;
     pthread_mutex_unlock(&lock);
@@ -47,15 +47,35 @@ static void arena_free(void *p) {
         return;
     }
     pthread_mutex_lock(&lock);
-    ((Slot *)p)->next = slots, slots = p;
-    if (!--live) {
-        if (cur - base > (64 << 20)) {
-            rt_log("mali_arena: the compiler's %.0f MB go back to the system", (double)(cur - base) / 1e6);
-            madvise(base, (size_t)(cur - base), MADV_DONTNEED);
-        }
-        slots = NULL, cur = base;
-    }
+    spare[nspare++] = (uint32_t)((uint64_t)((uint8_t *)p - base) / SLOT);
+    live--;
     pthread_mutex_unlock(&lock);
+}
+
+// After a giant program: the pages no block in use touches go back to the system. The driver keeps a few thousand blocks
+// for its pipelines, so waiting for none to be in use never came: a race after the largest compute program's build had
+// 6.7 GB of the compiler's in swap (RG557, 27/12/2026).
+void mali_arena_trim(void) {
+    if (!base) return;
+    pthread_mutex_lock(&lock);
+    const uint32_t n = (uint32_t)((uint64_t)(cur - base) / SLOT);
+    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE) - 1;
+    uint8_t *is_free = calloc(n + 1u, 1);
+    uint64_t back = 0;
+    for (uint32_t i = 0; is_free && i < nspare; i++) is_free[spare[i]] = 1;
+    for (uint32_t i = 0; is_free && i < n;) {
+        uint32_t k = i;
+        while (k < n && is_free[k]) k++;
+        const uintptr_t a = ((uintptr_t)base + (uint64_t)i * SLOT + pg) & ~pg, b = ((uintptr_t)base + (uint64_t)k * SLOT) & ~pg;
+        if (k > i && b > a && !madvise((void *)a, b - a, MADV_DONTNEED)) back += b - a;
+        i = k + 1;
+    }
+    const uint64_t kept = live, most = peak;
+    free(is_free);
+    pthread_mutex_unlock(&lock);
+    mallopt(M_PURGE, 0);
+    rt_log("mali_arena: %.0f MB of the compiler's go back to the system, %.0f MB stay in use, %.0f MB at most", (double)back / 1e6,
+           (double)(kept * SLOT) / 1e6, (double)(most * SLOT) / 1e6);
 }
 
 static void *arena_calloc(size_t a, size_t b) {
@@ -107,6 +127,8 @@ void mali_arena_install(void) {
     if (base) return;
     void *p = mmap(NULL, ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return;
+    spare = mmap(NULL, NSLOT * sizeof *spare, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (spare == MAP_FAILED) return;
     base = cur = p, end = base + ARENA_SIZE / SLOT * SLOT;
     int n[4] = {0};
     dl_iterate_phdr(patch, n);

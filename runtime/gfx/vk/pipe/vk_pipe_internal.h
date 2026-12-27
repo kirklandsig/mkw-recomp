@@ -283,6 +283,8 @@ VkPipelineCache cache_for(uint64_t id);
 // Mali's compiler takes over 5 GB for one of these (31 programs, the upscaler's networks and one other): not prepared.
 #define CS_MALI_WORDS 60000u
 #define GIANT_WORDS 90000u   // SPIR-V words from which a program is Mali's compiler's gigabytes (mali_arena.c)
+int cs_left_out(const GfxShader *cs, uint64_t words);   // vk_pipe_keys.c: too large for Mali's compiler and not one the races need
+extern PlatMutex giant_lock;   // vk_pipeline.c: one program above GIANT_WORDS at a time in the compiler
 const void *cache_feedback(VkPipelineCreationFeedbackCreateInfo *ci, VkPipelineCreationFeedback *fb, const void *next,
                            uint32_t stages);   // stages: the pipeline's stageCount
 void cache_built(uint64_t id, VkPipelineCache used, const VkPipelineCreationFeedback *fb);

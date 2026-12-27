@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "mali_arena.h"
 #include "cfg.h"
 #include "solid_spv.h"
 #include "vk_spirv_patch.h"
@@ -942,10 +943,23 @@ void prebuild_start(void) {
 // A compute pipeline for cs in layout l, with FIRST_STORE (sm86 glsl/first_store.py) set to first when not 0;
 // VK_NULL_HANDLE on failure. No lock needed (P.cache is driver-synchronised).
 #define FIRST_STORE_ID 0x7f0u   // glslang takes ids up to 0x7fe
+// Mali's compiler takes gigabytes and most of a minute for a compute program of this size, so they are not built, but for
+// the ones a race dispatches (MKW_GIANT_CS: the first 8 digits of each key, separated by commas). 0cb78db5 (1.8.0, 274 010
+// words) reads the light probes for every character and item and writes their ambient light, eight vectors an object:
+// without it their shaded side is black (RG557, 27/12/2026).
+int cs_left_out(const GfxShader *cs, uint64_t words) {
+    if (vk_ctx()->props.vendorID != 0x13b5 || words <= CS_MALI_WORDS) return 0;
+    const char *e = cfg_get("MKW_GIANT_CS");
+    const uint8_t *k = gfx_shader_key(cs);
+    char h[9];
+    snprintf(h, sizeof h, "%02x%02x%02x%02x", k[0], k[1], k[2], k[3]);
+    return !strstr(e ? e : "0cb78db5", h);
+}
+
 static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t first) {
     uint64_t words;
     const uint32_t *code = gfx_shader_spirv(cs, &words);
-    if (words > CS_MALI_WORDS && vk_ctx()->props.vendorID == 0x13b5) {
+    if (cs_left_out(cs, words)) {
         const uint8_t *k = gfx_shader_key(cs);
         static int n;
         if (n++ < 40) rt_log("vk_pipeline: compute program %02x%02x%02x%02x of %llu words is not built: too large for this driver", k[0],
@@ -984,7 +998,19 @@ static VkPipeline compute_create(const GfxShader *cs, const Layout *l, uint32_t 
         rt_log("compute build: %02x%02x%02x%02x%02x%02x%02x%02x words %llu first %u thread %d", k[0], k[1], k[2], k[3], k[4], k[5], k[6],
                k[7], (unsigned long long)words, first, (int)gettid());
     }
-    if (vkCreateComputePipelines(P.device, pc, 1, &ci, NULL, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    const int giant = words > GIANT_WORDS && vk_ctx()->props.vendorID == 0x13b5;
+    const double g0 = now_ms();
+    if (giant) {
+        plat_mutex_lock(&giant_lock);
+        rt_log("vk_pipeline: a compute program of %llu words goes to the compiler", (unsigned long long)words);
+    }
+    const VkResult made = vkCreateComputePipelines(P.device, pc, 1, &ci, NULL, &pipe);
+    if (giant) {
+        rt_log("vk_pipeline: compiled in %.1f s (%d)", (now_ms() - g0) / 1e3, (int)made);
+        if (now_ms() - g0 > 1000) mali_arena_trim();   // not from the cache
+        plat_mutex_unlock(&giant_lock);
+    }
+    if (made != VK_SUCCESS) pipe = VK_NULL_HANDLE;
     else if (cache_built(cid, pc, &fb), vk_ctx()->has_exec_stats) log_stats(pipe, &(VkPipeState){.vs = cs});
     if (pipe && vk_ctx()->set_name) {   // validation messages name the program (build/spirv/<key>.glsl)
         const uint8_t *k = gfx_shader_key(cs);

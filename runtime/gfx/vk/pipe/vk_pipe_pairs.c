@@ -309,7 +309,7 @@ void pairs_prewarm(void) {
     size_t nj = 0;
     stuck_load(path);
     plat_mutex_lock(&P.lock);
-    uint32_t cs_queued = 0, cs_stuck = 0, cs_giant = 0;
+    uint32_t cs_queued = 0, cs_stuck = 0, cs_giant = 0, cs_huge = 0;
     for (size_t i = 0; i < n; i++) {
         const GfxShader *vs, *fs, *vv, *fv;
         if (r[i].flags & PAIR_CS) {   // as a dispatch builds it (vk_exec_ops.c), with first_store_pre's two splits
@@ -324,11 +324,13 @@ void pairs_prewarm(void) {
                 continue;
             }
             uint64_t words = 0;
-            if (vk_ctx()->props.vendorID == 0x13b5 && gfx_shader_spirv(cs, &words) && words > CS_MALI_WORDS) {
+            if (gfx_shader_spirv(cs, &words) && cs_left_out(cs, words)) {
                 cs_giant++;
                 continue;
             }
-            int heavy = cs_barriers(cs) >= CS_HEAVY_BARRIERS;
+            const int huge = vk_ctx()->props.vendorID == 0x13b5 && words > GIANT_WORDS;   // a minute in the compiler, once
+            cs_huge += huge;
+            int heavy = huge || cs_barriers(cs) >= CS_HEAVY_BARRIERS;
             for (uint32_t first = 0; first < (gfx_shader_first_store(cs, 0) ? 3u : 1u) && nj < cap; first++) {
                 if (stuck_has(gfx_shader_key(cs), first)) cs_stuck++;
                 else jobs[nj++] = (PairJob){.kind = JOB_CS, .cs = cs, .first = first, .heavy = heavy}, cs_queued++;
@@ -414,7 +416,7 @@ void pairs_prewarm(void) {
     // ran at 0.02x after the stall (#734: Meteor Lake on Linux, 14 threads, 4 fps). Back from the driver each takes
     // its normal priority again before P.lock (pairs_build_returned). On Linux the lowering needs the right to raise
     // it again (platform.h) and is skipped without it: there the dropped queue is what frees the cores.
-    unsigned limit = PJ.no_stall ? PAIRS_STALL_SETUP_MS : PAIRS_STALL_MS;
+    unsigned limit = PJ.no_stall || cs_huge ? PAIRS_STALL_SETUP_MS : PAIRS_STALL_MS;
     const char *sl = cfg_get("MKW_PAIRS_STALL_MS");   // diagnosis: another limit, for the boot and the setup alike
     if (sl && atoi(sl) > 0) limit = (unsigned)atoi(sl);
     int64_t last = 0;

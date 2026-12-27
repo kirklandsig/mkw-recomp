@@ -4,8 +4,7 @@
 chip and Mali graphics. It is a fork of [mkw-recomp](https://github.com/adriadam10/mkw-recomp), tuned for the **Anbernic RG557
 (Dimensity 8300, Mali-G615)**.
 
-> **Work in progress.** Races run close to 30 fps on the RG557 at 960x540 (down to 27-28 in busy stretches), but characters look too dark in the shade, long sessions can
-> run out of memory, and controls, sound and saving are barely tested. Read the [known problems](android/README.md#known-problems) first.
+> **Work in progress.** Races run close to 30 fps on the RG557 at 960x540 (with dips to 27-28), but long sessions can run out of memory, and controls, sound and saving are barely tested. Read the [known problems](android/README.md#known-problems) first.
 > There is no APK to download: it would contain the game. You build it from your own dump.
 
 **[Build it and try it](android/README.md)** · [Report a problem](https://github.com/kirklandsig/mkw-recomp/issues) ·

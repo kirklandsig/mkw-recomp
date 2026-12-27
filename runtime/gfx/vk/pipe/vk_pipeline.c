@@ -48,6 +48,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "mali_arena.h"
 #include "cfg.h"
 #include "solid_spv.h"
 #include "vk_pipe_internal.h"
@@ -969,6 +970,8 @@ static void pipe_trace(const VkPipeState *s, int done, uint64_t ns) {
            f ? f[2] : 0, f ? f[3] : 0, f ? f[4] : 0, f ? f[5] : 0, f ? f[6] : 0, f ? f[7] : 0, (unsigned long long)fw, ns / 1e6, proc, (int)gettid());
 }
 
+PlatMutex giant_lock = PLAT_MUTEX_INIT;
+
 VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l, uint32_t fs_off) {
     if (k->meshp) return create_mesh(s, k, l);
     pipe_test_stall(s->vs, s->fs);
@@ -1113,7 +1116,6 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
     uint64_t vs_words = 0;
     gfx_shader_spirv(s->vs, &vs_words);
     int giant = vk_ctx()->props.vendorID == 0x13b5 && vs_words > GIANT_WORDS;   // 3 GB and 25 s in Mali's compiler
-    static PlatMutex giant_lock = PLAT_MUTEX_INIT;
     if (giant) {
         plat_mutex_lock(&giant_lock);
         rt_log("vk_pipeline: a vertex program of %llu words goes to the compiler", (unsigned long long)vs_words);
@@ -1122,6 +1124,7 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
     VkResult r = vkCreateGraphicsPipelines(P.device, pc, 1, &pi, NULL, &pipe);
     if (giant) {
         rt_log("vk_pipeline: compiled in %.1f s (%d)", (double)(kern_now_ns() - tr0) / 1e9, (int)r);
+        if (kern_now_ns() - tr0 > 1000000000ull) mali_arena_trim();   // not from the cache
         plat_mutex_unlock(&giant_lock);
     }
     pipe_trace(s, 1, kern_now_ns() - tr0);
